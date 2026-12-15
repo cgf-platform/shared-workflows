@@ -1,11 +1,23 @@
-"""Order tests for the publish workflows: no unscanned image reaches the registry.
+"""Order tests for the publish workflows: their own steps scan before they push.
 
 service-publish and docker-publish build an image, record its ID, scan it, check that
 the scan left a readable report (the gate alone passes on a missing one), gate, and only
 then push. The gate, the report check and the image check have their own tests. What is
-pinned here is the order of the steps and how they may fail or be skipped, which no
-linter checks: swap two steps, or put an `if:` on the gate, and actionlint, zizmor and
-the helpers' own tests all stay green while an unscanned image is pushed.
+pinned here, on the parsed workflows, is:
+- the ID record, the scan, the report check, the gate, the login, the push and the
+  `main` alias each exist once, in that order;
+- the scan, the check and the gate carry no `if:`, and no step from the scan to the
+  alias has `continue-on-error`; the push and the alias run only on success;
+- the push step re-reads the image ID and refuses one that differs from the recorded ID;
+- among the workflow's own steps, only the push and then the alias write to the
+  registry, in the forms listed at RUN_REGISTRY_WRITE.
+No linter checks these: swap two steps, or put an `if:` on the gate, and actionlint,
+zizmor and the helpers' own tests all stay green while an unscanned image is pushed.
+
+Limits: the test reads workflow files, not what runs. A script from the caller's repo
+(the image check, the build script) can write to a registry in ways no workflow text
+shows, and a registry write in a form not listed goes unseen; the late registry login
+is the only, partial, defence there.
 
 The workflows are parsed with Ruby's standard YAML library (Psych, on libyaml). Python's
 standard library has no YAML parser, CI runs these tests on the runner's bare Python,
@@ -24,6 +36,7 @@ import subprocess
 import unittest
 from pathlib import Path
 from typing import Callable
+from unittest import mock
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github/workflows"
 SERVICE_PUBLISH = "service-publish.yml"
@@ -57,20 +70,38 @@ RUN_REGISTRY_WRITE = re.compile(
     r"|\b(?:crane|skopeo|oras)\b"
 )
 OUTPUTS_THAT_PUSH = re.compile(r"push=true|type=registry")
+# The push step's image-ID guard: SCANNED_ID comes from the record step, and before the
+# step's first registry write the script re-reads the tag's image ID, compares it with
+# SCANNED_ID (refusing an empty one) and exits 1 on a mismatch.
+SCANNED_ID_FROM_RECORD = re.compile(r"\$\{\{\s*steps\.image-id\.outputs\.id\s*\}\}")
+GUARD_PARTS = (
+    re.compile(r"docker\s+image\s+inspect\s+--format\s+'\{\{\.Id\}\}'\s+\"\$IMAGE:\$TAG\""),
+    re.compile(r"-z\s+\"\$SCANNED_ID\""),
+    re.compile(r"!=\s*\"\$SCANNED_ID\""),
+    re.compile(r"\bexit\s+1\b"),
+)
 # A status function in `if:` lets a step run after an earlier step has failed.
 RUNS_AFTER_FAILURE = re.compile(r"\b(?:always|failure|cancelled)\s*\(")
 YAML_TO_JSON = "print JSON.generate(YAML.safe_load(STDIN.read, aliases: true))"
 
 
 def parse_yaml(text: str) -> object:
-    completed = subprocess.run(
-        ["ruby", "-ryaml", "-rjson", "-e", YAML_TO_JSON],
-        input=text,
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
-    )
+    try:
+        completed = subprocess.run(
+            ["ruby", "-ryaml", "-rjson", "-e", YAML_TO_JSON],
+            input=text,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+    except FileNotFoundError:
+        raise RuntimeError(
+            "These tests need Ruby on PATH: they parse the workflows with Ruby's standard "
+            "YAML library (Psych), because Python's standard library has no YAML parser and "
+            "CI runs them on the runner's bare Python. The GitHub runner image ships Ruby; "
+            "install it locally to run them. They fail rather than skip without it."
+        ) from None
     if completed.returncode != 0:
         raise ValueError(f"not valid YAML: {completed.stderr.strip()}")
     return json.loads(completed.stdout)
@@ -159,6 +190,18 @@ def writes_to_registry(step: dict) -> bool:
     return False
 
 
+def guards_the_scanned_id(step: dict) -> bool:
+    env = step.get("env")
+    if not isinstance(env, dict):
+        return False
+    if not SCANNED_ID_FROM_RECORD.fullmatch(str(env.get("SCANNED_ID", "")).strip()):
+        return False
+    script = shell_code(str(step.get("run", "")))
+    first_write = RUN_REGISTRY_WRITE.search(script)
+    before_write = script[: first_write.start()] if first_write else script
+    return all(part.search(before_write) for part in GUARD_PARTS)
+
+
 def single_index(
     steps: list[dict], what: str, predicate: Callable[[dict], bool], problems: list[str]
 ) -> int | None:
@@ -174,8 +217,9 @@ def order_violations(workflow: dict) -> list[str]:
 
     Checked: the steps that must exist once each; which steps write to the registry
     (see RUN_REGISTRY_WRITE); their order; `if:` on the scan, the check and the gate;
-    `continue-on-error` from the scan to the main alias; and status functions in the
-    `if:` of the push and the alias. An empty list means none of these was found.
+    `continue-on-error` from the scan to the main alias; the push step's image-ID guard
+    (see GUARD_PARTS); and status functions in the `if:` of the push and the alias. An
+    empty list means none of these was found.
     """
     steps = steps_of(workflow)
     problems: list[str] = []
@@ -227,6 +271,12 @@ def order_violations(workflow: dict) -> list[str]:
             problems.append(
                 f"'{label(steps[index])}' has continue-on-error; its failure must stop the job"
             )
+
+    if not guards_the_scanned_id(steps[push]):
+        problems.append(
+            f"'{label(steps[push])}' lacks the image-ID guard: SCANNED_ID from "
+            f"`steps.{IMAGE_ID}.outputs.id`, compared with the tag's image ID before the push"
+        )
 
     for index in (push, alias):
         condition = str(steps[index].get("if", ""))
@@ -282,6 +332,13 @@ def with_condition_text(text: str, step_name: str, condition: list[str]) -> str:
     return text[:end] + "".join(f"{indent}{line}\n" for line in condition) + text[end:]
 
 
+class YamlParserTest(unittest.TestCase):
+    def test_missing_ruby_fails_with_a_message_saying_why_it_is_needed(self) -> None:
+        with mock.patch.object(subprocess, "run", side_effect=FileNotFoundError("ruby")):
+            with self.assertRaisesRegex(RuntimeError, r"need Ruby.*Psych.*no YAML parser"):
+                parse_yaml("a: 1\n")
+
+
 class PublishOrderTest(unittest.TestCase):
     def test_service_publish_pushes_nothing_unscanned(self) -> None:
         self.assertEqual([], order_violations(read(SERVICE_PUBLISH)))
@@ -332,6 +389,27 @@ class OrderCheckCatchesMistakesTest(unittest.TestCase):
                 self.assert_caught(
                     swapped(read(name), is_image_id, is_scan), "recorded before the scan"
                 )
+
+    def test_push_without_the_image_id_guard_is_caught(self) -> None:
+        def drop_env(steps: list[dict]) -> None:
+            del steps[index_of(steps, is_push)]["env"]["SCANNED_ID"]
+
+        def read_another_id(steps: list[dict]) -> None:
+            steps[index_of(steps, is_push)]["env"]["SCANNED_ID"] = "${{ steps.scan.outputs.id }}"
+
+        def drop_guard(steps: list[dict]) -> None:
+            push = steps[index_of(steps, is_push)]
+            push["run"] = "set -euo pipefail\n" + push["run"][push["run"].index("docker push") :]
+
+        cases = {
+            "SCANNED_ID env removed": drop_env,
+            "SCANNED_ID from another step": read_another_id,
+            "guard removed from the script": drop_guard,
+        }
+        for name in PUBLISH_WORKFLOWS:
+            for case, change in cases.items():
+                with self.subTest(workflow=name, case=case):
+                    self.assert_caught(edited(read(name), change), "image-ID guard")
 
     def test_report_check_out_of_place_is_caught(self) -> None:
         for name in PUBLISH_WORKFLOWS:
