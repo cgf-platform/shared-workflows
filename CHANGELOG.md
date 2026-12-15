@@ -59,19 +59,23 @@ flags the commits that reach `main` without a green, merged pull request, and
   `continue-on-error` from the scan to the alias; and no registry write it recognises
   (listed in the test) other than the push and the alias. Each mistake it guards against
   is itself tested on an edited copy of the workflow.
-- **`main-guard`**: on a push, classifies every commit in `before..after` (after a force
-  push, the new head only, with a warning; on a manual run, the commit given as `sha`) as
-  `OK`, `NO_MERGED_PULL` or `FAILED_CHECKS`, writes the verdicts to the run summary, and
-  opens one issue labelled `main-guard` per flagged commit, never a second while one is
-  open, then fails. The check runs judged are the merged pull request's head's; none at
-  all passes, a completed one that is not success, neutral or skipped fails. Input `sha`.
+- **`main-guard`**: on a push, classifies every commit in `before...after` (after a force
+  push, every commit new to the branch, with a warning; on a manual run, the commit given
+  as `sha`; a branch deletion, none) as `OK`, `NO_MERGED_PULL`, `FAILED_CHECKS` or
+  `PENDING_CHECKS`, writes the verdicts to the run summary, and opens one issue labelled
+  `main-guard` per flagged commit, never a second while one is open, then fails. The
+  check runs judged are the merged pull request's head's, awaited up to 20 minutes; none
+  at all passes, a completed one that is not success, neutral or skipped fails, one still
+  running at the deadline is flagged. A `before` GitHub does not know fails the job.
+  Input `sha`.
   No secrets; callers grant `contents: read`, `pull-requests: read`, `checks: read`,
   `issues: write`.
 - **`registry-cleanup`**: deletes the versions of `ghcr.io/<owner>/<package-name>` last
   updated more than `max-age-days` (`30`) ago whose tags are all `main-*` or that have
   none; never a version with any other tag (`v*`, `main`, `latest`), the most recent image
   whose commit carries the `dev/healthy` commit status, or a manifest that a kept image
-  index references. `dry-run` is `true` by default. No secrets; callers grant
+  index references. A commit GitHub does not know, newer than that image (or with no
+  such image), fails the job before anything is deleted. `dry-run` is `true` by default. No secrets; callers grant
   `packages: write` and `statuses: read`, and deleting needs the calling repository to
   hold the Admin role on the package.
 - **`tests/test_main_guard.py`** and **`tests/test_registry_cleanup.py`**: the verdicts,

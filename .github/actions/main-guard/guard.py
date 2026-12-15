@@ -7,23 +7,31 @@ to the guarded branch it classifies each pushed commit, and opens an issue label
 `main-guard` for each one that is not OK.
 
 A commit is
-- OK when a pull request merged into the branch introduced it and none of that pull
-  request's completed check runs failed. A pull request with no check run at all (its
-  path filters skipped every workflow) is OK. The merge or squash commit of a pull
-  request is OK: GitHub lists that pull request for it.
-- NO_MERGED_PULL when no pull request merged into the branch introduced it. A pull
-  request merged into another branch does not count.
+- OK when a pull request merged into the branch introduced it and all of that pull
+  request's check runs completed without failing. A pull request with no check run at
+  all (its path filters skipped every workflow) is OK. The merge or squash commit of a
+  pull request is OK: GitHub lists that pull request for it.
+- NO_MERGED_PULL when no pull request merged into the branch introduced it, asked twice
+  (GitHub can take a moment to link a just-merged pull request). A pull request merged
+  into another branch does not count.
 - FAILED_CHECKS when such a pull request has a completed check run whose conclusion is
   not success, neutral or skipped (failure, cancelled, timed_out, action_required...).
+- PENDING_CHECKS when none failed but one was still not completed at the deadline.
 
 The check runs judged are those of the pull request's head commit, where its validation
-ran, not those of the pushed commit, where this guard and the publication run. A check
-still running when the guard reads it is not judged.
+ran. A pull request merged while its checks were still running is not let through: the
+guard waits for them to complete, up to CHECKS_WAIT_SECONDS for the whole run (inside
+the job's timeout), then judges them. Its own run is left out, for when the pull
+request's head is the pushed commit itself.
 
-Which commits: on a push, every commit in before..after, from the compare API. When the
-push created the branch, when `before` is unknown to GitHub, or when `after` is not a
-fast-forward of `before` (a force push), only the new head is classified, with a
-warning. On a manual run, the commit named by SHA, and only it.
+Which commits: on a push, every commit the compare API lists for before...after. After a
+force push (`after` not a fast-forward of `before`) that is every commit new to the
+branch, with a warning. When the push created the branch, only its head. A push that
+deleted the branch checks nothing. A `before` GitHub does not know fails the job rather
+than guess. On a manual run, the commit named by SHA, and only it.
+
+Untrusted text (check names, pull request titles) goes into issues as code spans, so it
+can neither format nor mention; nothing echoed into a workflow command keeps a line break.
 
 A commit with an open `main-guard` issue (its full SHA in the title) gets no second one.
 The label is created when the repository lacks it, and an issue that comes back without
@@ -42,6 +50,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
@@ -55,17 +64,23 @@ PASSING_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
 FULL_SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 NO_COMMIT = re.compile(r"0+")  # `before` of a push that created the branch
 PER_PAGE = "per_page=100"
+CHECKS_WAIT_SECONDS = 20 * 60  # the job's timeout-minutes (30) leaves room to open the issues
+CHECKS_POLL_SECONDS = 30
+PULLS_RETRY_SECONDS = 15
+CODE_SPAN_LIMIT = 200
 
 
 class Verdict(enum.Enum):
     OK = "OK"
     NO_MERGED_PULL = "NO_MERGED_PULL"
     FAILED_CHECKS = "FAILED_CHECKS"
+    PENDING_CHECKS = "PENDING_CHECKS"
 
 
 REASONS = {
     Verdict.NO_MERGED_PULL: "without a merged pull request",
     Verdict.FAILED_CHECKS: "through a pull request whose checks failed",
+    Verdict.PENDING_CHECKS: "through a pull request whose checks were still running",
 }
 
 
@@ -80,6 +95,8 @@ def classify_commit(sha: str, associated_pulls: list[dict], check_runs: list[dic
         return Verdict.NO_MERGED_PULL
     if failed_check_runs(check_runs):
         return Verdict.FAILED_CHECKS
+    if pending_check_runs(check_runs):
+        return Verdict.PENDING_CHECKS
     return Verdict.OK
 
 
@@ -89,6 +106,28 @@ def failed_check_runs(check_runs: list[dict]) -> list[dict]:
         for run in check_runs
         if run.get("status") == "completed" and run.get("conclusion") not in PASSING_CONCLUSIONS
     ]
+
+
+def pending_check_runs(check_runs: list[dict]) -> list[dict]:
+    return [run for run in check_runs if run.get("status") != "completed"]
+
+
+def code_span(text: object) -> str:
+    """Untrusted text as inline code: one line, no backtick, so no markdown and no mention."""
+    flat = " ".join(str(text).replace("`", "'").split())
+    if len(flat) > CODE_SPAN_LIMIT:
+        flat = flat[: CODE_SPAN_LIMIT - 3] + "..."
+    return f"`{flat}`"
+
+
+def one_line(text: object) -> str:
+    """Text for a summary line: line breaks become spaces."""
+    return " ".join(str(text).splitlines())
+
+
+def command_text(text: object) -> str:
+    """Text for a workflow command (::error::): one line, `%` escaped as the runner expects."""
+    return one_line(str(text).replace("%", "%25"))
 
 
 class GuardError(Exception):
@@ -175,8 +214,10 @@ class Context:
     repository: str
     branch: str
     server_url: str
+    run_id: str
     run_url: str
     actor: str
+    checks_deadline: float  # time.monotonic() after which running checks are no longer awaited
 
 
 @dataclass
@@ -185,6 +226,7 @@ class Result:
     verdict: Verdict
     pulls: list[dict]
     failed_checks: list[dict]
+    pending_checks: list[dict] = field(default_factory=list)
     issue: dict | None = None
     issue_existed: bool = False
 
@@ -203,12 +245,15 @@ def read_context(env: Mapping[str, str]) -> Context:
         raise GuardError(f"main-guard guards a branch, but this run is on '{ref}'.")
     repository = env["GITHUB_REPOSITORY"]
     server_url = env.get("GITHUB_SERVER_URL", "https://github.com")
+    run_id = env.get("GITHUB_RUN_ID", "")
     return Context(
         repository=repository,
         branch=ref.removeprefix("refs/heads/"),
         server_url=server_url,
-        run_url=f"{server_url}/{repository}/actions/runs/{env.get('GITHUB_RUN_ID', '')}",
+        run_id=run_id,
+        run_url=f"{server_url}/{repository}/actions/runs/{run_id}",
         actor=env.get("GITHUB_ACTOR", "unknown"),
+        checks_deadline=time.monotonic() + CHECKS_WAIT_SECONDS,
     )
 
 
@@ -228,6 +273,8 @@ def plan_commits(api: GitHub, context: Context, env: Mapping[str, str]) -> Plan:
         )
     event = read_event(env.get("GITHUB_EVENT_PATH", ""))
     before, after = str(event.get("before", "")), str(event.get("after", ""))
+    if event.get("deleted") is True or NO_COMMIT.fullmatch(after):
+        return Plan([], [f"The push deleted `{context.branch}`: there is no commit to check."])
     if not FULL_SHA.fullmatch(after):
         raise GuardError(f"the push event names no head commit ('{after}').")
     if NO_COMMIT.fullmatch(before):
@@ -243,18 +290,21 @@ def plan_push_range(api: GitHub, context: Context, before: str, after: str) -> P
     except ApiError as error:
         if error.status != 404:
             raise
-        return head_only(after, f"`{before}` is unknown to GitHub ({error})")
+        raise GuardError(
+            f"GitHub does not know the push's `before` commit {before} ({error}), so the "
+            f"pushed commits cannot be listed. Check them with manual runs (input sha)."
+        ) from error
     status = pages[0].get("status")
-    if status != "ahead":
-        return head_only(after, f"`{after}` is not a fast-forward of `{before}` (compare: {status})")
     commits = [commit["sha"] for page in pages for commit in page.get("commits", [])]
-    return Plan(commits or [after])
-
-
-def head_only(after: str, why: str) -> Plan:
-    note = f"{why}; history was rewritten or is unknown, so only the new head `{after}` is checked."
-    print(f"::warning title=Not a fast-forward::{note}")
-    return Plan([after], [note])
+    plan = Plan(commits or [after])
+    if status != "ahead":
+        note = (
+            f"`{after}` is not a fast-forward of `{before}` (compare: {status}): history was "
+            f"rewritten, so the {len(plan.commits)} commit(s) new to the branch are checked."
+        )
+        print(f"::warning title=Not a fast-forward::{command_text(note)}")
+        plan.notes.append(note)
+    return plan
 
 
 def read_event(path: str) -> dict:
@@ -269,17 +319,49 @@ def read_event(path: str) -> dict:
 
 
 def check_commit(api: GitHub, context: Context, sha: str, runs_by_head: dict[str, list[dict]]) -> Result:
-    associated = api.get_list(f"repos/{context.repository}/commits/{sha}/pulls?{PER_PAGE}")
-    pulls = [pull for pull in associated if pull.get("base", {}).get("ref") == context.branch]
+    pulls = pulls_into_branch(api, context, sha)
+    if not any(pull.get("merged_at") for pull in pulls):
+        time.sleep(PULLS_RETRY_SECONDS)
+        pulls = pulls_into_branch(api, context, sha)
     merged = [pull for pull in pulls if pull.get("merged_at")]
     runs: list[dict] = []
     for pull in merged:
         head = pull["head"]["sha"]
         if head not in runs_by_head:
-            pages = api.get_pages(f"repos/{context.repository}/commits/{head}/check-runs?{PER_PAGE}")
-            runs_by_head[head] = [run for page in pages for run in page.get("check_runs", [])]
+            runs_by_head[head] = completed_check_runs(api, context, head)
         runs.extend(runs_by_head[head])
-    return Result(sha, classify_commit(sha, pulls, runs), merged, failed_check_runs(runs))
+    return Result(
+        sha, classify_commit(sha, pulls, runs), merged, failed_check_runs(runs), pending_check_runs(runs)
+    )
+
+
+def pulls_into_branch(api: GitHub, context: Context, sha: str) -> list[dict]:
+    associated = api.get_list(f"repos/{context.repository}/commits/{sha}/pulls?{PER_PAGE}")
+    return [pull for pull in associated if pull.get("base", {}).get("ref") == context.branch]
+
+
+def completed_check_runs(api: GitHub, context: Context, head: str) -> list[dict]:
+    """The check runs of `head` once all have completed, or as they stand at the deadline."""
+    while True:
+        pages = api.get_pages(f"repos/{context.repository}/commits/{head}/check-runs?{PER_PAGE}")
+        runs = [
+            run
+            for page in pages
+            for run in page.get("check_runs", [])
+            if not is_own_run(run, context)
+        ]
+        remaining = context.checks_deadline - time.monotonic()
+        if not pending_check_runs(runs) or remaining <= 0:
+            return runs
+        time.sleep(min(CHECKS_POLL_SECONDS, remaining))
+
+
+def is_own_run(run: dict, context: Context) -> bool:
+    """A job of this guard's workflow run: GitHub links its check run to the run's job page."""
+    if not context.run_id:
+        return False
+    marker = f"/{context.repository}/actions/runs/{context.run_id}/job/"
+    return any(marker in str(run.get(key) or "") for key in ("details_url", "html_url"))
 
 
 def open_issues(api: GitHub, context: Context, flagged: list[Result]) -> None:
@@ -332,14 +414,24 @@ def issue_body(context: Context, result: Result) -> str:
         f"Commit `{result.sha}` reached `{context.branch}` {REASONS[result.verdict]}.",
         "",
         f"- Commit: {context.server_url}/{context.repository}/commit/{result.sha}",
-        f"- Run started by: {context.actor}",
+        f"- Run started by: {code_span(context.actor)}",
         f"- Guard run: {context.run_url}",
     ]
-    lines += [f"- Pull request: {pull.get('html_url')}" for pull in result.pulls]
     lines += [
-        f"- Failed check: {run.get('name')} ({run.get('conclusion')}) {run.get('html_url', '')}".rstrip()
+        f"- Pull request: {pull.get('html_url')} {code_span(pull['title']) if pull.get('title') else ''}".rstrip()
+        for pull in result.pulls
+    ]
+    lines += [
+        f"- Failed check: {code_span(run.get('name'))} ({run.get('conclusion')}) {run.get('html_url') or ''}".rstrip()
         for run in result.failed_checks
     ]
+    if result.verdict is Verdict.PENDING_CHECKS:
+        minutes = CHECKS_WAIT_SECONDS // 60
+        lines += [
+            f"- Still running after {minutes} minutes: {code_span(run.get('name'))} ({run.get('status')}) "
+            f"{run.get('html_url') or ''}".rstrip()
+            for run in result.pending_checks
+        ]
     lines += [
         "",
         "On the free plan, forks, merges by the CTO only and this guard stand in for branch "
@@ -379,15 +471,16 @@ def main() -> int:
         if flagged:
             open_issues(api, context, flagged)
     except (GuardError, ApiError) as error:
-        print(f"::error title=main-guard could not check::{error}")
-        write_summary(["### main-guard", "", f"**Could not check the push.** {error}", ""])
+        print(f"::error title=main-guard could not check::{command_text(error)}")
+        write_summary(["### main-guard", "", f"**Could not check the push.** {one_line(error)}", ""])
         return 1
     write_summary(summary_lines(context, plan, results))
     for result in flagged:
-        print(
-            f"::error title=Unguarded commit::{result.sha} reached {context.branch} "
-            f"{REASONS[result.verdict]} (issue #{result.issue.get('number')})."
+        message = (
+            f"{result.sha} reached {context.branch} {REASONS[result.verdict]} "
+            f"(issue #{result.issue.get('number')})."
         )
+        print(f"::error title=Unguarded commit::{command_text(message)}")
     print(f"main-guard: {len(results)} commit(s) checked, {len(flagged)} flagged.")
     return 1 if flagged else 0
 

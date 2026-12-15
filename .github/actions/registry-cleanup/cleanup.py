@@ -12,8 +12,14 @@ Never deleted, whatever their age:
 - the most recent image whose commit carries the commit status `dev/healthy` in state
   success: the last image known to run healthy in development, the rollback target;
 - a manifest that a kept image index references. The per-platform images and the
-  attestations of a multi-platform or attested image are untagged versions of their
-  own; deleting them would break the tagged image.
+  attestations of a multi-platform or attested image are versions of their own, usually
+  untagged; deleting them would break the image. Whenever anything would be deleted, the
+  manifest of every kept version is read for this.
+
+The dev/healthy protection fails closed: when GitHub does not know the commit of a
+version newer than the healthy one it finds (404 or 422 on its status, as after a force
+push), or of any version when it finds none, that version could be the real rollback
+target, so the job fails and deletes nothing.
 
 Age counts from `updated_at`, not `created_at`, so an identical image that a newer
 commit re-tagged counts as young; where the two are equal it makes no difference.
@@ -78,7 +84,14 @@ def is_disposable(version: dict) -> bool:
 
 
 def last_update(version: dict) -> datetime:
-    return datetime.fromisoformat(version["updated_at"].replace("Z", "+00:00"))
+    raw = version.get("updated_at")
+    try:
+        moment = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except ValueError as error:
+        raise CleanupError(f"version {version.get('id')} has updated_at '{raw}', not a timestamp.") from error
+    if moment.tzinfo is None:
+        raise CleanupError(f"version {version.get('id')} has updated_at '{raw}', with no timezone.")
+    return moment
 
 
 def child_digests(manifest: dict) -> set[str]:
@@ -208,28 +221,53 @@ def read_settings(env: Mapping[str, str]) -> Settings:
 
 
 def most_recent_healthy(api: GitHub, repository: str, versions: list[dict]) -> dict | None:
-    """The most recently updated version one of whose `main-<sha>` commits is dev/healthy."""
+    """The most recently updated version one of whose `main-<sha>` commits is dev/healthy.
+
+    Fails when GitHub does not know the commit of a newer version, or of any version when
+    none is healthy: that version may be the real rollback target.
+    """
+    unknown: list[tuple[dict, str]] = []
     for version in sorted(versions, key=last_update, reverse=True):
         for tag in tags_of(version) or []:
             match = MAIN_TAG.fullmatch(tag)
-            if match and is_healthy(api, repository, match.group(1)):
+            if not match:
+                continue
+            state = healthy_state(api, repository, match.group(1))
+            if state is None:
+                unknown.append((version, match.group(1)))
+            elif state:
+                newer_unknown = [(v, s) for v, s in unknown if v["id"] != version["id"]]
+                if newer_unknown:
+                    raise unknown_commits_error(newer_unknown, f"newer than the dev/healthy `{version['name']}`")
                 return version
+    if unknown:
+        raise unknown_commits_error(unknown, "and no image is known to be dev/healthy")
     return None
 
 
-def is_healthy(api: GitHub, repository: str, sha: str) -> bool:
+def healthy_state(api: GitHub, repository: str, sha: str) -> bool | None:
+    """Whether commit `sha` carries dev/healthy in state success; None when GitHub does not know it."""
     try:
         combined = api.get(f"repos/{repository}/commits/{sha}/status?{PER_PAGE}")
     except ApiError as error:
-        # 404 or 422: GitHub no longer knows the commit (history rewritten), so it carries
-        # no status. Anything else is a failure to read, not an answer.
+        # 404 or 422: GitHub does not know the commit (history rewritten). Anything else is
+        # a failure to read, not an answer.
         if error.status in (404, 422):
-            print(f"Commit {sha} is unknown to GitHub ({error}); it carries no {HEALTHY_CONTEXT}.")
-            return False
+            print(f"Commit {sha} is unknown to GitHub (HTTP {error.status}).")
+            return None
         raise
     return any(
         status.get("context") == HEALTHY_CONTEXT and status.get("state") == "success"
         for status in combined.get("statuses", [])
+    )
+
+
+def unknown_commits_error(unknown: list[tuple[dict, str]], why: str) -> CleanupError:
+    listed = ", ".join(f"main-{sha} on `{version['name']}`" for version, sha in unknown)
+    return CleanupError(
+        f"cannot tell which image is the most recent {HEALTHY_CONTEXT} one, so nothing is "
+        f"deleted: GitHub does not know the commit of {listed}, {why}. Check those versions "
+        f"and delete them by hand if they are not the rollback target."
     )
 
 
@@ -267,13 +305,17 @@ def plan_deletions(api: GitHub, settings: Settings, versions: list[dict]) -> tup
     protected = {healthy["name"]} if healthy else set()
     now = datetime.now(timezone.utc)
     deletions = select_deletions(versions, protected, now, settings.max_age_days)
-    # Only an untagged version can be a kept index's manifest, so only then are indexes read:
-    # those of the kept versions that are tagged, or whose tags GitHub did not report.
-    if any(tags_of(version) == [] for version in deletions):
+    # Any version, tagged or not, can be a manifest of a kept index: read every kept version
+    # once, then again those that the children found keep in turn (an index of indexes).
+    read: set[int] = set()
+    while deletions:
         deleting = {version["id"] for version in deletions}
-        for version in versions:
-            if version["id"] not in deleting and tags_of(version) != []:
-                protected |= child_digests(read_manifest(settings.image, version["name"]))
+        unread = [v for v in versions if v["id"] not in deleting and v["id"] not in read]
+        if not unread:
+            break
+        for version in unread:
+            protected |= child_digests(read_manifest(settings.image, version["name"]))
+            read.add(version["id"])
         deletions = select_deletions(versions, protected, now, settings.max_age_days)
     # Indexes (tagged) before manifests (untagged): a run stopped half-way leaves orphan
     # manifests for the next run, never a tagged image missing its manifests.
@@ -298,6 +340,16 @@ def summary_lines(settings: Settings, versions: list[dict], deletions: list[dict
             for v in deletions
         ]
     return lines + [""]
+
+
+def one_line(text: object) -> str:
+    """Text for a summary line: line breaks become spaces."""
+    return " ".join(str(text).splitlines())
+
+
+def command_text(text: object) -> str:
+    """Text for a workflow command (::error::): one line, `%` escaped as the runner expects."""
+    return one_line(str(text).replace("%", "%25"))
 
 
 def write_summary(lines: list[str]) -> None:
@@ -329,8 +381,8 @@ def main() -> int:
         if not settings.dry_run:
             delete_versions(api, settings, deletions)
     except (CleanupError, ApiError) as error:
-        print(f"::error title=Registry cleanup failed::{error}")
-        write_summary(["### Registry cleanup", "", f"**Failed.** {error}", ""])
+        print(f"::error title=Registry cleanup failed::{command_text(error)}")
+        write_summary(["### Registry cleanup", "", f"**Failed.** {one_line(error)}", ""])
         return 1
     write_summary(summary_lines(settings, versions, deletions, healthy))
     verb = "would be deleted (dry run)" if settings.dry_run else "deleted"

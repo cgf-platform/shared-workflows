@@ -58,12 +58,45 @@ def check_run(name: str = "validate", conclusion: str | None = "success", status
     }
 
 
+def own_run(name: str = "guard / Check how commits reached main") -> dict:
+    """A check run of this guard's own workflow run (GITHUB_RUN_ID 4242), still running."""
+    run = check_run(name, conclusion=None, status="in_progress")
+    run["details_url"] = f"https://github.com/{REPO}/actions/runs/4242/job/99"
+    run["html_url"] = f"https://github.com/{REPO}/actions/runs/4242/job/99"
+    return run
+
+
 def compare(status: str, *shas: str) -> dict:
     return {"status": status, "commits": [{"sha": sha} for sha in shas]}
 
 
 def runs_page(*runs: dict) -> dict:
     return {"total_count": len(runs), "check_runs": list(runs)}
+
+
+class Answers:
+    """Successive answers to the same request; the last one repeats."""
+
+    def __init__(self, *answers: object) -> None:
+        self.answers = list(answers)
+
+    def next(self) -> object:
+        return self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+
+
+class FakeClock:
+    """Stands in for time.monotonic and time.sleep: sleeping moves the clock, instantly."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
 
 
 class FakeGitHub:
@@ -79,12 +112,17 @@ class FakeGitHub:
         if key not in self.routes:
             raise AssertionError(f"unexpected API call: {key}")
         answer = self.routes[key]
+        if isinstance(answer, Answers):
+            answer = answer.next()
         if isinstance(answer, Exception):
             raise answer
         return answer
 
     def get(self, path: str) -> object:
         return self._answer("GET", path)
+
+    def count(self, method: str, path: str) -> int:
+        return self.paths(method).count(path)
 
     def get_pages(self, path: str) -> list[object]:
         return [self._answer("GET", path)]
@@ -115,11 +153,15 @@ def created_issue(number: int = 41, labels: tuple[str, ...] = ("main-guard",)) -
 
 
 class GuardResult:
-    def __init__(self, exit_code: int, stdout: str, summary: str, api: FakeGitHub) -> None:
+    def __init__(self, exit_code: int, stdout: str, summary: str, api: FakeGitHub, clock: FakeClock) -> None:
         self.exit_code = exit_code
         self.stdout = stdout
         self.summary = summary
         self.api = api
+        self.clock = clock
+
+    def workflow_commands(self) -> list[str]:
+        return [line for line in self.stdout.splitlines() if line.startswith("::")]
 
 
 class ClassifyCommitTest(unittest.TestCase):
@@ -156,10 +198,20 @@ class ClassifyCommitTest(unittest.TestCase):
 
         self.assertEqual(guard.Verdict.OK, guard.classify_commit(AFTER, [merged_pull()], runs))
 
-    def test_a_check_still_running_is_not_judged(self) -> None:
-        runs = [check_run("validate"), check_run("slow", conclusion=None, status="in_progress")]
+    def test_a_check_still_running_is_flagged_as_pending(self) -> None:
+        # main() waits for the checks first; what is still running at its deadline is flagged.
+        for status in ("queued", "in_progress", "waiting", "requested", "pending"):
+            with self.subTest(status):
+                runs = [check_run("validate"), check_run("slow", conclusion=None, status=status)]
 
-        self.assertEqual(guard.Verdict.OK, guard.classify_commit(AFTER, [merged_pull()], runs))
+                verdict = guard.classify_commit(AFTER, [merged_pull()], runs)
+
+                self.assertEqual(guard.Verdict.PENDING_CHECKS, verdict)
+
+    def test_a_failed_check_outranks_a_pending_one(self) -> None:
+        runs = [check_run("validate", "failure"), check_run("slow", conclusion=None, status="in_progress")]
+
+        self.assertEqual(guard.Verdict.FAILED_CHECKS, guard.classify_commit(AFTER, [merged_pull()], runs))
 
 
 class MainTest(unittest.TestCase):
@@ -193,13 +245,16 @@ class MainTest(unittest.TestCase):
             "GITHUB_STEP_SUMMARY": str(summary_file),
         }
         api = FakeGitHub(routes)
+        clock = FakeClock()
         stdout = io.StringIO()
         with mock.patch.dict(os.environ, env, clear=True), \
                 mock.patch.object(guard, "GitHub", return_value=api), \
+                mock.patch.object(guard.time, "monotonic", clock.monotonic), \
+                mock.patch.object(guard.time, "sleep", clock.sleep), \
                 contextlib.redirect_stdout(stdout):
             exit_code = guard.main()
         summary = summary_file.read_text(encoding="utf-8") if summary_file.exists() else ""
-        return GuardResult(exit_code, stdout.getvalue(), summary, api)
+        return GuardResult(exit_code, stdout.getvalue(), summary, api, clock)
 
     @staticmethod
     def routes() -> dict[str, object]:
@@ -261,7 +316,7 @@ class MainTest(unittest.TestCase):
         self.assertEqual(2, len(issues))  # FIRST and AFTER both came through pull request #7
         self.assertIn("checks failed", issues[0]["title"])
         self.assertIn(f"https://github.com/{REPO}/pull/7", issues[0]["body"])
-        self.assertIn("validate (failure)", issues[0]["body"])
+        self.assertIn("`validate` (failure)", issues[0]["body"])
         self.assertNotIn("lint", issues[0]["body"])
 
     def test_every_commit_of_the_push_is_classified(self) -> None:
@@ -342,32 +397,164 @@ class MainTest(unittest.TestCase):
         self.assertIn("::error title=main-guard could not check::", result.stdout)
         self.assertIn("without the main-guard label", result.stdout)
 
-    # -- the push range ----------------------------------------------------------
+    # -- checks still running ----------------------------------------------------
 
-    def test_force_push_classifies_the_new_head_only(self) -> None:
+    def test_a_running_check_is_waited_for_then_judged(self) -> None:
+        cases = {"it then fails": ("failure", 1), "it then passes": ("success", 0)}
+        for name, (conclusion, exit_code) in cases.items():
+            with self.subTest(name):
+                routes = self.routes()
+                routes[f"GET repos/{REPO}/commits/{PR_HEAD}/check-runs"] = Answers(
+                    runs_page(check_run("validate", conclusion=None, status="in_progress")),
+                    runs_page(check_run("validate", conclusion)),
+                )
+
+                result = self.run_guard(routes)
+
+                self.assertEqual(exit_code, result.exit_code)
+                self.assertTrue(result.clock.sleeps)
+                self.assertEqual(2, result.api.count("GET", f"repos/{REPO}/commits/{PR_HEAD}/check-runs"))
+
+    def test_a_check_still_running_at_the_deadline_is_flagged(self) -> None:
         routes = self.routes()
-        routes[f"GET repos/{REPO}/compare/{BEFORE}...{AFTER}"] = compare("diverged", FIRST, AFTER)
+        routes[f"GET repos/{REPO}/compare/{BEFORE}...{AFTER}"] = compare("ahead", AFTER)
+        routes[f"GET repos/{REPO}/commits/{PR_HEAD}/check-runs"] = runs_page(
+            check_run("lint"), check_run("validate", conclusion=None, status="in_progress")
+        )
+
+        result = self.run_guard(routes)
+
+        self.assertEqual(1, result.exit_code)
+        self.assertLessEqual(sum(result.clock.sleeps), guard.CHECKS_WAIT_SECONDS)
+        self.assertGreaterEqual(sum(result.clock.sleeps), guard.CHECKS_WAIT_SECONDS - guard.CHECKS_POLL_SECONDS)
+        [issue] = result.api.posted(f"repos/{REPO}/issues")
+        self.assertIn("checks were still running", issue["title"])
+        self.assertIn("`validate` (in_progress)", issue["body"])
+        self.assertIn("PENDING_CHECKS", result.summary)
+
+    def test_the_guards_own_run_is_not_waited_for(self) -> None:
+        # The pull request's head is the pushed commit, where this guard itself is running.
+        routes = self.routes()
+        routes[f"GET repos/{REPO}/compare/{BEFORE}...{AFTER}"] = compare("ahead", AFTER)
+        routes[f"GET repos/{REPO}/commits/{AFTER}/pulls"] = [merged_pull(head_sha=AFTER)]
+        routes[f"GET repos/{REPO}/commits/{AFTER}/check-runs"] = runs_page(check_run("validate"), own_run())
 
         result = self.run_guard(routes)
 
         self.assertEqual(0, result.exit_code)
+        self.assertEqual([], result.clock.sleeps)
+
+    # -- the pull request lookup ---------------------------------------------------
+
+    def test_pull_request_lookup_is_retried_once_before_flagging(self) -> None:
+        # GitHub can take a moment to associate a just-merged pull request with its commits.
+        routes = self.routes()
+        routes[f"GET repos/{REPO}/commits/{AFTER}/pulls"] = Answers([], [merged_pull()])
+
+        result = self.run_guard(routes)
+
+        self.assertEqual(0, result.exit_code)
+        self.assertEqual(2, result.api.count("GET", f"repos/{REPO}/commits/{AFTER}/pulls"))
+        self.assertTrue(result.clock.sleeps)
+
+    def test_commit_still_without_a_pull_request_after_the_retry_is_flagged(self) -> None:
+        routes = self.routes()
+        routes[f"GET repos/{REPO}/commits/{AFTER}/pulls"] = []
+
+        result = self.run_guard(routes)
+
+        self.assertEqual(1, result.exit_code)
+        self.assertEqual(2, result.api.count("GET", f"repos/{REPO}/commits/{AFTER}/pulls"))
+
+    # -- untrusted text ------------------------------------------------------------
+
+    def test_untrusted_names_in_the_issue_are_code_and_mention_no_one(self) -> None:
+        routes = self.routes()
+        pull = merged_pull()
+        pull["title"] = "Fix it @cgf-dsi/everyone **now**\n# Heading"
+        routes[f"GET repos/{REPO}/commits/{FIRST}/pulls"] = [pull]
+        routes[f"GET repos/{REPO}/commits/{AFTER}/pulls"] = [pull]
+        routes[f"GET repos/{REPO}/commits/{PR_HEAD}/check-runs"] = runs_page(
+            check_run("evil `@someone`\n[link](https://evil.example) #1", "failure")
+        )
+
+        result = self.run_guard(routes)
+
+        body = result.api.posted(f"repos/{REPO}/issues")[0]["body"]
+        self.assertIn("`Fix it @cgf-dsi/everyone **now** # Heading`", body)
+        self.assertIn("`evil '@someone' [link](https://evil.example) #1` (failure)", body)
+        for line in body.splitlines():
+            self.assertFalse(line.startswith("#"), line)
+            self.assertFalse(line.startswith("["), line)
+        outside_code = "".join(body.split("`")[0::2])
+        self.assertNotIn("@", outside_code)
+
+    def test_newlines_in_the_sha_input_cannot_start_a_workflow_command(self) -> None:
+        result = self.run_guard(
+            self.routes(), event_name="workflow_dispatch", event={}, sha=f"{FIRST}\n::warning::injected"
+        )
+
+        self.assertEqual(1, result.exit_code)
+        [command] = result.workflow_commands()
+        self.assertTrue(command.startswith("::error title=main-guard could not check::"), command)
+        self.assertNotIn("\n::warning", result.summary)
+
+    # -- the push range ----------------------------------------------------------
+
+    def test_force_push_classifies_every_new_commit(self) -> None:
+        routes = self.routes()
+        routes[f"GET repos/{REPO}/compare/{BEFORE}...{AFTER}"] = compare("diverged", FIRST, AFTER)
+        routes[f"GET repos/{REPO}/commits/{FIRST}/pulls"] = []
+
+        result = self.run_guard(routes)
+
+        self.assertEqual(1, result.exit_code)
+        self.assertIn(f"repos/{REPO}/commits/{FIRST}/pulls", result.api.paths("GET"))
         self.assertIn(f"repos/{REPO}/commits/{AFTER}/pulls", result.api.paths("GET"))
-        self.assertNotIn(f"repos/{REPO}/commits/{FIRST}/pulls", result.api.paths("GET"))
+        [issue] = result.api.posted(f"repos/{REPO}/issues")
+        self.assertIn(FIRST, issue["title"])
         self.assertIn("::warning title=Not a fast-forward::", result.stdout)
         self.assertIn("diverged", result.summary)
 
-    def test_unknown_before_commit_classifies_the_new_head(self) -> None:
+    def test_force_push_opens_one_issue_per_new_commit_and_none_twice(self) -> None:
+        routes = self.routes()
+        routes[f"GET repos/{REPO}/compare/{BEFORE}...{AFTER}"] = compare("diverged", FIRST, AFTER)
+        routes[f"GET repos/{REPO}/commits/{FIRST}/pulls"] = []
+        routes[f"GET repos/{REPO}/commits/{AFTER}/pulls"] = []
+        routes[f"GET repos/{REPO}/issues"] = [
+            {"number": 12, "title": f"main-guard: {FIRST} reached main without a merged pull request"}
+        ]
+
+        result = self.run_guard(routes)
+
+        [issue] = result.api.posted(f"repos/{REPO}/issues")
+        self.assertIn(AFTER, issue["title"])
+        self.assertIn("#12 (already open)", result.summary)
+
+    def test_unknown_before_commit_fails_the_job(self) -> None:
+        # Falling back to the head would leave the rest of the push unchecked, silently.
         routes = self.routes()
         routes[f"GET repos/{REPO}/compare/{BEFORE}...{AFTER}"] = not_found()
 
         result = self.run_guard(routes)
 
-        self.assertEqual(0, result.exit_code)
-        self.assertEqual(
-            [f"repos/{REPO}/commits/{AFTER}/pulls"],
-            [path for path in result.api.paths("GET") if path.endswith("/pulls")],
-        )
-        self.assertIn("::warning title=Not a fast-forward::", result.stdout)
+        self.assertEqual(1, result.exit_code)
+        self.assertFalse(any(path.endswith("/pulls") for path in result.api.paths("GET")))
+        self.assertIn("::error title=main-guard could not check::", result.stdout)
+        self.assertIn(BEFORE, result.summary)
+
+    def test_push_that_deletes_the_branch_passes_without_checking(self) -> None:
+        events = {
+            "deleted flag": {"before": BEFORE, "after": ZERO, "deleted": True},
+            "zero head": {"before": BEFORE, "after": ZERO},
+        }
+        for name, event in events.items():
+            with self.subTest(name):
+                result = self.run_guard(self.routes(), event=event)
+
+                self.assertEqual(0, result.exit_code)
+                self.assertEqual([], result.api.calls)
+                self.assertIn("deleted", result.summary)
 
     def test_push_that_creates_the_branch_classifies_its_head(self) -> None:
         result = self.run_guard(self.routes(), event={"before": ZERO, "after": AFTER})

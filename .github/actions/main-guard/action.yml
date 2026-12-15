@@ -3,7 +3,8 @@ description: >-
   Classifies every commit of a push (or the one commit named on a manual run) by how it
   reached the branch, writes the verdicts to the run summary, and opens an issue
   labelled `main-guard` for each commit that arrived without a merged pull request or
-  through one whose checks failed. Fails the step when it flags a commit.
+  through one whose checks failed, or were still running after 20 minutes of waiting.
+  Fails the step when it flags a commit.
 
 inputs:
   sha:

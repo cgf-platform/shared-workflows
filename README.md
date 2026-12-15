@@ -157,14 +157,19 @@ jobs:
       sha: ${{ inputs.sha }}
 ```
 
-On a push it checks every commit in `before..after`: each must come from a pull request
-merged into the branch, none of whose check runs failed. The check runs judged are the
-pull request's own, on its head commit; a pull request with no check run (its path
-filters skipped every workflow) passes, and a check still running is not judged. Each
-commit that fails gets one issue labelled `main-guard` (the label is created if missing;
-a commit with an open issue gets no second one), and the job fails. After a force push
-only the new head is checked, with a warning. A manual run checks the one commit given.
-It reads the API only; nothing from the caller's repository runs.
+On a push it checks every commit in `before...after`: each must come from a pull request
+merged into the branch, all of whose check runs completed without failing. The check
+runs judged are the pull request's own, on its head commit; a pull request with no check
+run (its path filters skipped every workflow) passes. A pull request merged while its
+checks were still running is not let through: the guard waits up to 20 minutes for them
+(the job's timeout is 30), then judges them, and flags the commit `PENDING_CHECKS` if one
+is still running. Each commit that fails gets one issue labelled `main-guard` (the label
+is created if missing; a commit with an open issue gets no second one), and the job
+fails. Check names and pull request titles appear in the issue as code, so they can
+neither format it nor mention anyone. After a force push every commit new to the branch
+is checked, with a warning; a `before` commit GitHub does not know fails the job; a push
+that deletes the branch checks nothing. A manual run checks the one commit given. It
+reads the API only; nothing from the caller's repository runs.
 
 ### Keeping the registry within the free plan
 
@@ -184,12 +189,21 @@ jobs:
     uses: cgf-platform/shared-workflows/.github/workflows/registry-cleanup.yml@v4.1.0
     with:
       package-name: order-service
-      dry-run: false   # only once a dry run's summary has been read
 ```
 
 `registry-cleanup` deletes the package versions last updated more than `max-age-days`
 (30) ago whose tags are all `main-*`, or that have none. It is a dry run unless
-`dry-run: false`: the run summary lists what would go and nothing is deleted. Deleting
+`dry-run: false`: the run summary lists what would go and nothing is deleted. Switching
+to real deletion is a separate, later step, once a dry run's summary has been read and
+the Admin role below checked:
+
+```yaml
+    with:
+      package-name: order-service
+      dry-run: false
+```
+
+Deleting
 with the `GITHUB_TOKEN` also needs the calling repository to hold the **Admin** role on
 the package (package settings, *Manage Actions access*). GitHub documents that a
 repository whose workflow publishes a package is granted that role; with a reusable
@@ -327,9 +341,12 @@ could fail without stopping the job.
 version only when it is older than the cutoff, every tag it carries is `main-*` (or it
 has none), it is not the most recent image whose commit carries `dev/healthy`, and no
 kept image index references it. A tag it does not know (`v1.2.3`, `main`, `latest`)
-keeps the version, and so do tags GitHub did not report. An image index it needs and
-cannot read stops the job before anything is deleted, and indexes go before their
-manifests, so a run stopped half-way leaves orphans, never a broken tagged image.
+keeps the version, and so do tags GitHub did not report. Whenever anything would be
+deleted, every kept version's manifest is read, so a tagged child of a kept index is kept
+too. An image index it needs and cannot read, a commit GitHub does not know that could
+be the `dev/healthy` one, or a timestamp it cannot read stops the job before anything is
+deleted; indexes go before their manifests, so a run stopped half-way leaves orphans,
+never a broken tagged image.
 
 **Everything is pinned.** Third-party actions by commit SHA with a version
 comment; consumers pin this repo by immutable tag. There is deliberately no

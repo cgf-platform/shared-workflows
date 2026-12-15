@@ -188,6 +188,10 @@ def index(*children: str) -> dict:
 SINGLE_MANIFEST = {"mediaType": "application/vnd.oci.image.manifest.v1+json", "schemaVersion": 2, "layers": []}
 
 
+def unknown_commit(status: int = 422) -> Exception:
+    return cleanup.ApiError(status, "GET", "u", "No commit found for SHA")
+
+
 class CleanupResult:
     def __init__(self, exit_code: int, stdout: str, summary: str, api: FakeGitHub, manifest_reads: list[str]) -> None:
         self.exit_code = exit_code
@@ -195,6 +199,9 @@ class CleanupResult:
         self.summary = summary
         self.api = api
         self.manifest_reads = manifest_reads
+
+    def workflow_commands(self) -> list[str]:
+        return [line for line in self.stdout.splitlines() if line.startswith("::")]
 
 
 class MainTest(unittest.TestCase):
@@ -328,7 +335,117 @@ class MainTest(unittest.TestCase):
         self.assertEqual(0, result.exit_code)
         self.assertEqual([gone["id"]], result.api.deleted_ids())
 
+    def test_unknown_commit_of_the_only_version_fails_closed(self) -> None:
+        # It may be the dev/healthy image: nothing proves it is not.
+        only = self.v(1, [f"main-{sha(1)}"], 40)
+        routes = {
+            f"GET {VERSIONS}": [only],
+            f"GET repos/{REPO}/commits/{sha(1)}/status": unknown_commit(422),
+            f"DELETE {VERSIONS}/{only['id']}": None,
+        }
+
+        result = self.run_cleanup(routes, DRY_RUN="false")
+
+        self.assertEqual(1, result.exit_code)
+        self.assertEqual([], result.api.deleted_ids())
+        self.assertIn("::error title=Registry cleanup failed::", result.stdout)
+        self.assertIn(sha(1), result.summary)
+
+    def test_unknown_commit_newer_than_the_healthy_image_fails_closed(self) -> None:
+        newer, older = self.v(1, [f"main-{sha(1)}"], 40), self.v(2, [f"main-{sha(2)}"], 50)
+        routes = {
+            f"GET {VERSIONS}": [older, newer],
+            f"GET repos/{REPO}/commits/{sha(1)}/status": unknown_commit(404),
+            f"GET repos/{REPO}/commits/{sha(2)}/status": healthy(),
+            f"DELETE {VERSIONS}/{newer['id']}": None,
+        }
+
+        result = self.run_cleanup(routes, DRY_RUN="false")
+
+        self.assertEqual(1, result.exit_code)
+        self.assertEqual([], result.api.deleted_ids())
+        self.assertIn(sha(1), result.stdout)
+
+    def test_unknown_commit_with_no_healthy_image_fails_closed(self) -> None:
+        reported, unknown = self.v(1, [f"main-{sha(1)}"], 40), self.v(2, [f"main-{sha(2)}"], 50)
+        routes = {
+            f"GET {VERSIONS}": [reported, unknown],
+            f"GET repos/{REPO}/commits/{sha(2)}/status": unknown_commit(422),
+            f"DELETE {VERSIONS}/{reported['id']}": None,
+            f"DELETE {VERSIONS}/{unknown['id']}": None,
+        }
+
+        result = self.run_cleanup(routes, DRY_RUN="false")
+
+        self.assertEqual(1, result.exit_code)
+        self.assertEqual([], result.api.deleted_ids())
+
+    def test_unknown_commit_of_the_healthy_image_itself_does_not_stop_the_cleanup(self) -> None:
+        # Re-tagged image: one of its commits is gone, the other is dev/healthy.
+        chosen = self.v(1, [f"main-{sha(1)}", f"main-{sha(2)}"], 40)
+        old = self.v(3, [f"main-{sha(3)}"], 50)
+        routes = {
+            f"GET {VERSIONS}": [chosen, old],
+            f"GET repos/{REPO}/commits/{sha(1)}/status": unknown_commit(422),
+            f"GET repos/{REPO}/commits/{sha(2)}/status": healthy(),
+            f"DELETE {VERSIONS}/{old['id']}": None,
+        }
+
+        result = self.run_cleanup(routes, DRY_RUN="false")
+
+        self.assertEqual(0, result.exit_code)
+        self.assertEqual([old["id"]], result.api.deleted_ids())
+
+    # -- timestamps and untrusted text -------------------------------------------------
+
+    def test_timestamp_without_a_timezone_fails_with_an_error_not_a_traceback(self) -> None:
+        naive = self.v(1, [f"main-{sha(1)}"], 40)
+        naive["updated_at"] = "2026-10-01T00:00:00"
+        routes = {f"GET {VERSIONS}": [naive], f"DELETE {VERSIONS}/{naive['id']}": None}
+
+        result = self.run_cleanup(routes, DRY_RUN="false")
+
+        self.assertEqual(1, result.exit_code)
+        self.assertEqual([], result.api.deleted_ids())
+        self.assertIn("::error title=Registry cleanup failed::", result.stdout)
+        self.assertIn("2026-10-01T00:00:00", result.summary)
+
+    def test_newlines_in_a_setting_cannot_start_a_workflow_command(self) -> None:
+        result = self.run_cleanup({}, PACKAGE_NAME="x\n::warning::injected", DRY_RUN="false")
+
+        self.assertEqual(1, result.exit_code)
+        [command] = result.workflow_commands()
+        self.assertTrue(command.startswith("::error title=Registry cleanup failed::"), command)
+
     # -- image indexes -----------------------------------------------------------
+
+    def test_tagged_child_of_a_kept_index_is_kept(self) -> None:
+        # No untagged version is selected, yet the release index needs its main-* child.
+        release, child = self.v(1, ["v1.2.3"], 200), self.v(2, [f"main-{sha(2)}"], 200)
+        routes = {f"GET {VERSIONS}": [release, child], f"DELETE {VERSIONS}/{child['id']}": None}
+
+        result = self.run_cleanup(routes, DRY_RUN="false", manifests={digest(1): index(digest(2))})
+
+        self.assertEqual(0, result.exit_code)
+        self.assertEqual([], result.api.deleted_ids())
+        self.assertIn(f"ghcr.io/{ORG}/{PACKAGE}@{digest(1)}", result.manifest_reads)
+
+    def test_children_of_a_kept_untagged_index_are_kept(self) -> None:
+        # A young index whose tags moved away still references an old manifest.
+        young_index, old_child = self.v(1, [], 5), self.v(2, [], 200)
+        routes = {f"GET {VERSIONS}": [young_index, old_child], f"DELETE {VERSIONS}/{old_child['id']}": None}
+
+        result = self.run_cleanup(routes, DRY_RUN="false", manifests={digest(1): index(digest(2))})
+
+        self.assertEqual([], result.api.deleted_ids())
+
+    def test_no_index_is_read_when_nothing_would_be_deleted(self) -> None:
+        routes = {f"GET {VERSIONS}": [self.v(1, ["v1.2.3"], 200), self.v(2, [f"main-{sha(2)}"], 3)]}
+
+        result = self.run_cleanup(routes)
+
+        self.assertEqual([], result.manifest_reads)
+
 
     def test_children_of_a_kept_index_are_kept(self) -> None:
         # A multi-platform or attested release: the index is tagged, its manifests are not.
