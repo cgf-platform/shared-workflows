@@ -222,11 +222,14 @@ are only visible through code scanning -- so when the SARIF upload fails, a rele
 is blocked with no way to see why. The gate always writes the finding table to the
 run summary first.
 
-**Scan before push.** The publish workflows build into the runner's engine, scan,
-gate, and only then log in to the registry and push; `main` moves last, and only to
-the digest just pushed. [`tests/test_publish_order.py`](tests/test_publish_order.py)
-fails if the login or anything that writes to the registry moves above the gate, or
-if the scan, the gate or the push could fail without stopping the job.
+**Scan before push, and fail closed.** The publish workflows build into the runner's
+engine, scan, check that the scan left a readable SARIF report, gate, and only then
+log in to the registry and push; `main` moves last, and only to the digest just pushed.
+The report check exists because the gate alone passes when it finds no report.
+[`tests/test_publish_order.py`](tests/test_publish_order.py) fails if the login or
+anything that writes to the registry moves above the gate, if the report check leaves
+its place between the scan and the gate, or if the scan, the check, the gate or the
+push could fail without stopping the job.
 `docker-release` predates this rule and pushes without a scan; see the
 [changelog](CHANGELOG.md).
 
@@ -243,6 +246,7 @@ moving `v2` alias — a moving tag is `@master` with better manners.
     jvm-report/               JUnit + JaCoCo -> run summary; uploads HTML reports
     image-facts/              size, platform, run-as user, JDK-vs-JRE, buildpacks
     vulnerability-gate/       renders Grype SARIF, then gates on severity
+    scan-report-check/        fails when the scan left no readable SARIF report (publish)
     validate-release-version/ strict semver check + "release must be new", env-only
   workflows/
     service-validate.yml      PR build, no write scope

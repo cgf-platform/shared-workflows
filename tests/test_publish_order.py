@@ -1,7 +1,8 @@
 """Order tests for the publish workflows: nothing reaches the registry before the gate.
 
-service-publish and docker-publish build an image, scan it, and only then push it.
-The gate itself is covered by test_vulnerability_gate.py. What is pinned here is the
+service-publish and docker-publish build an image, scan it, check that the scan left a
+readable report (the gate alone passes on a missing one), and only then push it. The
+gate and the report check have their own tests. What is pinned here is the
 order of the steps around it, which no linter checks: swap two steps and actionlint,
 zizmor and the gate's own tests all stay green while an unscanned image is pushed.
 
@@ -26,6 +27,7 @@ DOCKER_PUBLISH = "docker-publish.yml"
 PUBLISH_WORKFLOWS = (SERVICE_PUBLISH, DOCKER_PUBLISH)
 
 SCAN_ACTION = "anchore/scan-action@"
+REPORT_CHECK_ACTION = "cgf-platform/shared-workflows/.github/actions/scan-report-check@"
 GATE_ACTION = "cgf-platform/shared-workflows/.github/actions/vulnerability-gate@"
 LOGIN_ACTION = "docker/login-action@"
 PUSH_ID = "push"
@@ -133,12 +135,13 @@ def order_violations(workflow: str) -> list[str]:
     """Every way this workflow could put an image in the registry before the gate passed."""
     steps = job_steps(workflow)
     problems: list[str] = []
-    scan = single(steps, "scan", lambda s: s.uses.startswith(SCAN_ACTION), problems)
-    gate = single(steps, "vulnerability gate", lambda s: s.uses.startswith(GATE_ACTION), problems)
-    login = single(steps, "registry login", lambda s: s.uses.startswith(LOGIN_ACTION), problems)
-    push = single(steps, f"`id: {PUSH_ID}`", lambda s: s.id == PUSH_ID, problems)
-    alias = single(steps, f"`id: {MAIN_ALIAS_ID}`", lambda s: s.id == MAIN_ALIAS_ID, problems)
-    if scan is None or gate is None or login is None or push is None or alias is None:
+    scan = single(steps, "scan", is_scan, problems)
+    check = single(steps, "scan report check", is_report_check, problems)
+    gate = single(steps, "vulnerability gate", is_gate, problems)
+    login = single(steps, "registry login", is_login, problems)
+    push = single(steps, f"`id: {PUSH_ID}`", is_push, problems)
+    alias = single(steps, f"`id: {MAIN_ALIAS_ID}`", is_main_alias, problems)
+    if any(step is None for step in (scan, check, gate, login, push, alias)):
         return problems
 
     writers = [s for s in steps if REGISTRY_WRITE.search(s.code)]
@@ -149,6 +152,9 @@ def order_violations(workflow: str) -> list[str]:
         )
 
     for earlier, later, why in (
+        (scan, check, "the check reads the scan's report"),
+        (check, gate, "the gate passes on a missing report, so the check must fail first"),
+        (check, push, "nothing is pushed unless the scan left a readable report"),
         (scan, gate, "the gate reads the scan's report"),
         (gate, login, "no registry credential exists before the gate has passed"),
         (gate, push, "nothing is pushed before the gate has passed"),
@@ -158,8 +164,8 @@ def order_violations(workflow: str) -> list[str]:
             problems.append(f"'{earlier.label}' must come before '{later.label}': {why}")
 
     # A failed scan leaves no report, and the gate passes on a missing report, so the
-    # scan must stop the job as surely as the gate does.
-    for step in (scan, gate, push):
+    # scan and the report check must stop the job as surely as the gate does.
+    for step in (scan, check, gate, push):
         if step.fields.get("continue-on-error", "false") != "false":
             problems.append(f"'{step.label}' has continue-on-error; its failure must stop the push")
 
@@ -178,6 +184,14 @@ def find(workflow: str, predicate: Callable[[Step], bool]) -> Step:
     matches = [s for s in job_steps(workflow) if predicate(s)]
     assert len(matches) == 1, f"expected one matching step, found {len(matches)}"
     return matches[0]
+
+
+def is_scan(step: Step) -> bool:
+    return step.uses.startswith(SCAN_ACTION)
+
+
+def is_report_check(step: Step) -> bool:
+    return step.uses.startswith(REPORT_CHECK_ACTION)
 
 
 def is_gate(step: Step) -> bool:
@@ -211,6 +225,13 @@ def swapped(workflow: str, first: Step, second: Step) -> str:
     return "\n".join(edited) + "\n"
 
 
+def without(workflow: str, step: Step) -> str:
+    """The workflow with one step deleted."""
+    lines = workflow.splitlines()
+    del lines[step.first_line : step.end_line]
+    return "\n".join(lines) + "\n"
+
+
 def with_key(workflow: str, step: Step, key_and_value: str) -> str:
     """The workflow with one more key on `step`, e.g. `continue-on-error: true`."""
     lines = workflow.splitlines()
@@ -229,7 +250,7 @@ class PublishOrderTest(unittest.TestCase):
     def test_docker_publish_runs_the_image_check_before_the_scan(self) -> None:
         workflow = read(DOCKER_PUBLISH)
         check = find(workflow, lambda s: s.id == IMAGE_CHECK_ID)
-        scan = find(workflow, lambda s: s.uses.startswith(SCAN_ACTION))
+        scan = find(workflow, is_scan)
 
         self.assertLess(check.first_line, scan.first_line)
         self.assertEqual("false", check.fields.get("continue-on-error", "false"))
@@ -271,9 +292,34 @@ class OrderCheckCatchesMistakesTest(unittest.TestCase):
 
                 self.assertNotEqual([], order_violations(inverted))
 
-    def test_continue_on_error_on_the_scan_the_gate_or_the_push_is_caught(self) -> None:
+    def test_report_check_out_of_place_is_caught(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            for other, cause in ((is_scan, "the check reads"), (is_gate, "must fail first")):
+                with self.subTest(workflow=name, cause=cause):
+                    workflow = read(name)
+
+                    inverted = swapped(workflow, find(workflow, is_report_check), find(workflow, other))
+
+                    self.assertTrue(any(cause in p for p in order_violations(inverted)))
+
+    def test_missing_report_check_is_caught(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            with self.subTest(name):
+                workflow = read(name)
+
+                edited = without(workflow, find(workflow, is_report_check))
+
+                self.assertIn(
+                    "expected exactly one scan report check step, found 0",
+                    order_violations(edited),
+                )
+
+    def test_continue_on_error_on_the_scan_the_check_the_gate_or_the_push_is_caught(
+        self,
+    ) -> None:
         targets = {
-            "scan": lambda s: s.uses.startswith(SCAN_ACTION),
+            "scan": is_scan,
+            "report check": is_report_check,
             "gate": is_gate,
             "push": is_push,
         }

@@ -158,6 +158,13 @@ jobs:
           only-fixed: true
           output-format: sarif
 
+      # Fail closed: the gate passes when it finds no report, so a scan that wrote
+      # nothing would let the image through. This stops the job first.
+      - name: Check the scan produced a report
+        uses: cgf-platform/shared-workflows/.github/actions/scan-report-check@v4.0.0
+        with:
+          sarif-file: ${{ steps.scan.outputs.sarif }}
+
       # Informational supply-chain record of exactly the bytes about to be published.
       # Never blocks: a syft hiccup must not fail an otherwise green publication.
       - name: Generate SBOM

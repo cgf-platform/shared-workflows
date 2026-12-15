@@ -38,10 +38,16 @@ so this is a MINOR.
   with `org.opencontainers.image.source` and `.revision`, so the GHCR package is linked to
   the calling repository and that repository's `GITHUB_TOKEN` can push to it; log in to
   the registry only after the gate; and refuse to run from any ref but `main`.
-- **`tests/test_publish_order.py`** pins the order: the push after the gate, the `main`
-  alias after the push, the login after the gate; no `continue-on-error` on the scan, the
-  gate or the push; nothing else writes to the registry. Each mistake it guards against
-  is itself tested on an edited copy of the workflow.
+- **`scan-report-check`** composite action: fails the job, naming the cause in the log
+  and the run summary, when the scan left no report, an empty one, or one that is not
+  SARIF (a JSON object whose `runs` each name their tool and list their results). Both
+  publish workflows run it between the scan and the gate, so they fail closed: the
+  vulnerability gate alone passes when it finds no report. The gate itself is unchanged.
+- **`tests/test_publish_order.py`** pins the order: the report check after the scan and
+  before the gate and the push, the push after the gate, the `main` alias after the push,
+  the login after the gate; no `continue-on-error` on the scan, the check, the gate or the
+  push; nothing else writes to the registry. Each mistake it guards against is itself
+  tested on an edited copy of the workflow.
 
 **Known issue, not fixed here: `docker-release` publishes without a scan.** It builds
 and pushes in one step and has no vulnerability scan or gate at all, so a Dockerfile
