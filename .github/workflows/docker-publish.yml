@@ -1,0 +1,226 @@
+name: docker-publish
+
+# Publication on every push to main for a Dockerfile app, without a version.
+#
+# Builds the image ONCE into the runner's Docker engine (load, no push), runs the
+# caller's own image check against it, scans it, and only then pushes it as
+# main-<commit sha> and moves the `main` alias. The registry digest is the job's
+# output and the deployment identity; the tags are aliases. No version and no GitHub
+# Release: a later release retags a digest that already ran, it does not rebuild.
+#
+# Nothing reaches the registry before the vulnerability gate has passed: the login,
+# the push and the alias all come after it (tests/test_publish_order.py).
+#
+# Callers must grant exactly:
+#   permissions:
+#     contents: read
+#     packages: write
+# No secrets.
+
+on:
+  workflow_call:
+    inputs:
+      image-name:
+        description: App name; the image is ghcr.io/<owner>/<image-name>
+        required: true
+        type: string
+      context:
+        description: Docker build context.
+        required: false
+        type: string
+        default: "."
+      image-check:
+        description: >-
+          Path, in the app repo, of an executable script that checks the built image
+          before it is scanned and pushed. It runs with IMAGE set to the local image
+          reference, which is also its first argument; a non-zero exit fails the job.
+          Empty (default) runs no check.
+        required: false
+        type: string
+        default: ""
+      severity-cutoff:
+        description: >-
+          Grype threshold that blocks the push. Paired with only-fixed, so a finding
+          with no available fix reports without blocking.
+        required: false
+        type: string
+        default: high
+      vulnerability-exceptions-file:
+        description: >-
+          Path, in the app repo, to a JSON list of time-boxed exceptions,
+          {id, owner, reason, expires: YYYY-MM-DD}. Absent file = no exceptions;
+          malformed file = the job fails; expired entry = the finding blocks again.
+        required: false
+        type: string
+        default: .github/vulnerability-exceptions.json
+      timeout-minutes:
+        required: false
+        type: number
+        default: 30
+    outputs:
+      image:
+        description: Fully qualified image name, without tag or digest
+        value: ${{ jobs.publish.outputs.image }}
+      digest:
+        description: Registry digest (sha256:...) of the pushed image, the deployment identity
+        value: ${{ jobs.publish.outputs.digest }}
+
+# Publications queue rather than cancel: killing one mid-push leaves a partial push.
+# GitHub drops a queued run when a newer one arrives. Runs queue in the order their
+# calling jobs start, so a caller with jobs before this one serialises its own runs
+# too (see README) to keep `main` in push order.
+concurrency:
+  group: publish-${{ inputs.image-name }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  publish:
+    name: Build, check, scan and publish
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+      packages: write   # push the image; the registry login comes after the gate
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/${{ inputs.image-name }}
+      TAG: main-${{ github.sha }}
+    outputs:
+      image: ${{ steps.push.outputs.image }}
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      # The tags say `main`, and the image updater deploys what `main` names: a call
+      # from any other ref would put unmerged code there.
+      - name: Refuse to publish from anything but main
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error title=Not main::docker-publish publishes pushes to main only, not $GITHUB_REF."
+            exit 1
+          fi
+
+      - name: Check out ${{ inputs.image-name }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false   # publication talks to the registry, never to git
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      # Loaded into the local engine, not pushed: the check and the scan below see the
+      # exact image that the push step sends. The source label links the GHCR package
+      # to the calling repository, which is what lets its GITHUB_TOKEN push to it.
+      - name: Build image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: ${{ inputs.context }}
+          load: true
+          push: false
+          tags: ${{ env.IMAGE }}:${{ env.TAG }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Record image facts
+        if: ${{ !cancelled() }}
+        uses: cgf-platform/shared-workflows/.github/actions/image-facts@v4.0.0
+        with:
+          image-ref: ${{ env.IMAGE }}:${{ env.TAG }}
+
+      # The app's own acceptance of its image (user, routes, headers). It runs before
+      # the registry login, so it holds no credential to push with.
+      - name: Run the image check
+        id: image-check
+        if: ${{ inputs.image-check != '' }}
+        env:
+          IMAGE_CHECK: ${{ inputs.image-check }}
+        run: |
+          set -euo pipefail
+          if [ ! -f "$IMAGE_CHECK" ]; then
+            echo "::error title=Image check not found::image-check '$IMAGE_CHECK' is not a file in $GITHUB_REPOSITORY."
+            exit 1
+          fi
+          image_ref="$IMAGE:$TAG"
+          IMAGE="$image_ref" "./$IMAGE_CHECK" "$image_ref"
+
+      # Scanned before the push, so a failing image is never published. The bytes
+      # scanned are the bytes the digest will address.
+      - name: Scan image for vulnerabilities
+        id: scan
+        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        with:
+          image: ${{ env.IMAGE }}:${{ env.TAG }}
+          fail-build: false   # the gate step below decides, with a readable report
+          severity-cutoff: ${{ inputs.severity-cutoff }}
+          only-fixed: true
+          output-format: sarif
+
+      # Informational supply-chain record of exactly the bytes about to be published.
+      # Never blocks: a syft hiccup must not fail an otherwise green publication.
+      - name: Generate SBOM
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        with:
+          image: ${{ env.IMAGE }}:${{ env.TAG }}
+          format: spdx-json
+          artifact-name: sbom-${{ inputs.image-name }}.spdx.json
+          upload-artifact-retention: 7
+
+      - name: Gate on vulnerabilities
+        uses: cgf-platform/shared-workflows/.github/actions/vulnerability-gate@v4.0.0
+        with:
+          sarif-file: ${{ steps.scan.outputs.sarif }}
+          severity-cutoff: ${{ inputs.severity-cutoff }}
+          exceptions-file: ${{ inputs.vulnerability-exceptions-file }}
+
+      # After the gate: nothing that ran before it, the image check included, had a
+      # registry credential to push with.
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The digest is read back from the registry, not from the local engine: it is
+      # what deploys, so a push without one fails rather than output nothing.
+      - name: Push main-<sha> and read its digest
+        id: push
+        run: |
+          set -euo pipefail
+          docker push "$IMAGE:$TAG"
+          digest=$(docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{json .Manifest}}' \
+                   | jq -r '.digest // empty') || digest=""
+          case "$digest" in
+            sha256:*) ;;
+            *)
+              echo "::error title=No digest::Pushed $IMAGE:$TAG but the registry returned no sha256 digest for it. Refusing to output an image that cannot be deployed."
+              exit 1
+              ;;
+          esac
+          {
+            echo "image=$IMAGE"
+            echo "digest=$digest"
+          } >> "$GITHUB_OUTPUT"
+          echo "**Published** \`$IMAGE@$digest\` as \`$TAG\`" >> "$GITHUB_STEP_SUMMARY"
+
+      # The alias the image updater follows. Moved only after main-<sha> is pushed, and
+      # checked to resolve to that same digest: `main` names exactly what was scanned.
+      - name: Move the main alias
+        id: tag-main
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          docker tag "$IMAGE:$TAG" "$IMAGE:main"
+          docker push "$IMAGE:main"
+          moved=$(docker buildx imagetools inspect "$IMAGE:main" --format '{{json .Manifest}}' \
+                  | jq -r '.digest // empty') || moved=""
+          if [ "$moved" != "$DIGEST" ]; then
+            echo "::error title=main alias mismatch::$IMAGE:main resolves to '${moved:-nothing}', not the published $DIGEST."
+            exit 1
+          fi

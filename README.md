@@ -82,6 +82,44 @@ jobs:
 
 Exposes `digest` and `image` as outputs. Consume the digest; never a tag.
 
+### Publishing every push to `main`, without a version
+
+A product that deploys every merge to a development environment, and releases later
+by retagging a digest that already ran rather than by rebuilding, calls
+`service-publish` on `main` instead of `service-release`:
+
+```yaml
+name: Main
+
+on:
+  push:
+    branches: [ main ]
+
+jobs:
+  publish:
+    permissions:
+      contents: read
+      packages: write
+    uses: cgf-platform/shared-workflows/.github/workflows/service-publish.yml@v4.1.0
+    with:
+      image-name: order-service
+    secrets:
+      GPR_USER: ${{ secrets.GPR_USER }}
+      GPR_KEY: ${{ secrets.GPR_KEY }}
+```
+
+A Dockerfile app calls `docker-publish.yml` the same way, with no secrets, and may pass
+`image-check: scripts/verify-image.sh`. Both build the image once, scan it, and only
+then push it as `main-<sha>` and move the `main` alias. They expose `image` and
+`digest`; consume the digest. They refuse to run from any ref but `refs/heads/main`.
+`GPR_KEY` stays read-only here: it is the only credential the build sees, and the push
+token reaches the job only after the vulnerability gate.
+
+Publications of one image queue in the order their calling jobs start. A caller whose
+workflow runs other jobs before `publish` also sets `concurrency` on that workflow
+(`group: main-${{ github.ref }}`, `cancel-in-progress: false`); otherwise an older
+commit whose earlier jobs ran longer can publish last and move `main` backwards.
+
 ## Inputs
 
 **`service-validate`** — `service-name` (required), `java-version` (empty: read
@@ -101,6 +139,20 @@ blocks), `publish-latest` (`false`), `timeout-minutes` (`45`).
 
 **`docker-release`** — `image-name`, `version`, `build-args`, `context`, `platforms`.
 For Dockerfile apps such as the Next.js frontends.
+
+**`service-publish`** — `image-name` (required), `java-version` (empty, as above),
+`severity-cutoff` (`high`), `vulnerability-exceptions-file`
+(`.github/vulnerability-exceptions.json`), `timeout-minutes` (`45`). Secrets (optional,
+read-only): `GPR_USER`, `GPR_KEY`. Outputs `image`, `digest`. Needs the Spring Boot
+Gradle plugin 4.1 or later: the `org.opencontainers.image.source` and `.revision` labels
+reach Paketo's image-labels buildpack through `bootBuildImage --environment`
+(`BP_OCI_SOURCE`, `BP_OCI_REVISION`), and the job fails if the image lacks them.
+
+**`docker-publish`** — `image-name` (required), `context` (`.`), `image-check` (empty:
+path of an executable script in the app repo, run before the scan and the push with
+`IMAGE` set to the local image, which is also its first argument), `severity-cutoff`,
+`vulnerability-exceptions-file`, `timeout-minutes` (`30`). Outputs `image`, `digest`.
+No secrets.
 
 **`library-validate`** / **`library-publish`** — for Gradle libraries and plugins
 published to GitHub Packages (`build-conventions`, `platform-starters`,
@@ -170,6 +222,14 @@ are only visible through code scanning -- so when the SARIF upload fails, a rele
 is blocked with no way to see why. The gate always writes the finding table to the
 run summary first.
 
+**Scan before push.** The publish workflows build into the runner's engine, scan,
+gate, and only then log in to the registry and push; `main` moves last, and only to
+the digest just pushed. [`tests/test_publish_order.py`](tests/test_publish_order.py)
+fails if the login or anything that writes to the registry moves above the gate, or
+if the scan, the gate or the push could fail without stopping the job.
+`docker-release` predates this rule and pushes without a scan; see the
+[changelog](CHANGELOG.md).
+
 **Everything is pinned.** Third-party actions by commit SHA with a version
 comment; consumers pin this repo by immutable tag. There is deliberately no
 moving `v2` alias — a moving tag is `@master` with better manners.
@@ -189,10 +249,12 @@ moving `v2` alias — a moving tag is `@master` with better manners.
     service-release.yml       build once, scan, SBOM, publish, GitHub Release
     service-promote.yml       write a released digest to the deploy ledger (staging or prod)
     docker-release.yml        the same release flow for Dockerfile apps
+    service-publish.yml       every push to main: build once, scan, push main-<sha> and main
+    docker-publish.yml        the same publication for Dockerfile apps
     library-validate.yml      PR build for a Gradle library
     library-publish.yml       manual versioned publish of a Gradle library
     ci.yml                    this repo's own CI (not reusable)
-tests/                        behaviour tests for the helper scripts
+tests/                        behaviour tests for the helper scripts, and the publish order
 ```
 
 Composite actions are referenced as `cgf-platform/shared-workflows/.github/actions/<name>@<tag>`,
@@ -211,7 +273,8 @@ cd <service-repo> && SERVICE_NAME=order-service python3 path/to/summarize.py
 Every service runs code from here, so a mistake in a workflow is a fleet-wide
 incident. [`ci.yml`](.github/workflows/ci.yml) runs on every pull request:
 
-- `python3 -m unittest discover -s tests -v`, the behaviour tests for the helper scripts.
+- `python3 -m unittest discover -s tests -v`, the behaviour tests for the helper scripts
+  and the order of the publish steps.
 - **actionlint** (which also runs shellcheck over every `run:` block), pinned by digest.
 - **zizmor**, a security audit of workflows and composite actions. Policy:
   [`.github/zizmor.yml`](.github/zizmor.yml). Inputs, secrets and the actor reach

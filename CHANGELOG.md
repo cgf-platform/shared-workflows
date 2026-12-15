@@ -11,6 +11,47 @@ existing green build. **PATCH** — a fix restoring intended behaviour.
 
 ---
 
+## v4.1.0
+
+Two reusable workflows publish an image on every push to `main`, without a version:
+`service-publish` for Spring Boot services and `docker-publish` for Dockerfile apps.
+Each builds the image once, scans it, and only then pushes it as `main-<sha>` and moves
+the `main` alias; the registry digest is the output and the deployment identity.
+Neither cuts a version or a GitHub Release: they serve products that release later by
+retagging a digest that already ran, never by rebuilding. No existing workflow changes,
+so this is a MINOR.
+
+**New**
+- **`service-publish`**: `./gradlew build bootBuildImage` in one invocation, image
+  facts, scan, vulnerability gate, then push. Inputs `image-name` (required),
+  `java-version`, `severity-cutoff` (`high`), `vulnerability-exceptions-file`,
+  `timeout-minutes` (`45`). Optional secrets `GPR_USER` / `GPR_KEY`, read-only: they are
+  the only credential the build sees. Callers grant `contents: read` and
+  `packages: write`. Needs the Spring Boot Gradle plugin 4.1 or later
+  (`bootBuildImage --environment`).
+- **`docker-publish`**: build with `load: true`, the app's own `image-check` script when
+  given, scan, gate, then push. Inputs `image-name` (required), `context` (`.`),
+  `image-check`, `severity-cutoff`, `vulnerability-exceptions-file`, `timeout-minutes`
+  (`30`). No secrets; callers grant `contents: read` and `packages: write`.
+- **Both** output `image` and `digest`, the digest read back from the registry after the
+  push (no digest fails the job); keep the SBOM 7 days as a run artifact; label the image
+  with `org.opencontainers.image.source` and `.revision`, so the GHCR package is linked to
+  the calling repository and that repository's `GITHUB_TOKEN` can push to it; log in to
+  the registry only after the gate; and refuse to run from any ref but `main`.
+- **`tests/test_publish_order.py`** pins the order: the push after the gate, the `main`
+  alias after the push, the login after the gate; no `continue-on-error` on the scan, the
+  gate or the push; nothing else writes to the registry. Each mistake it guards against
+  is itself tested on an edited copy of the workflow.
+
+**Known issue, not fixed here: `docker-release` publishes without a scan.** It builds
+and pushes in one step and has no vulnerability scan or gate at all, so a Dockerfile
+app's `v<version>` image reaches GHCR, and its GitHub Release is cut, whatever it
+contains. Fixing it means scanning before the push, which can fail a release that is
+green today: a MAJOR, to be scheduled with the frontends that call it. `docker-publish`
+already has the order that fix needs.
+
+---
+
 ## v4.0.1
 
 **Use this version, not v4.0.0.** The `v4.0.0` tag and GitHub Release were created
