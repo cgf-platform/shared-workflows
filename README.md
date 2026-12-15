@@ -128,6 +128,75 @@ workflow runs other jobs before `publish` also sets `concurrency` on that workfl
 (`group: main-${{ github.ref }}`, `cancel-in-progress: false`); otherwise an older
 commit whose earlier jobs ran longer can publish last and move `main` backwards.
 
+### Guarding `main` on the free plan
+
+GitHub's free plan has no branch protection in private repositories. A product that works
+from forks, where only the CTO merges, adds `main-guard`, which checks after the fact:
+
+```yaml
+name: Main guard
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full SHA of the commit to check
+        required: true
+
+jobs:
+  guard:
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+      issues: write
+    uses: cgf-platform/shared-workflows/.github/workflows/main-guard.yml@v4.1.0
+    with:
+      sha: ${{ inputs.sha }}
+```
+
+On a push it checks every commit in `before..after`: each must come from a pull request
+merged into the branch, none of whose check runs failed. The check runs judged are the
+pull request's own, on its head commit; a pull request with no check run (its path
+filters skipped every workflow) passes, and a check still running is not judged. Each
+commit that fails gets one issue labelled `main-guard` (the label is created if missing;
+a commit with an open issue gets no second one), and the job fails. After a force push
+only the new head is checked, with a warning. A manual run checks the one commit given.
+It reads the API only; nothing from the caller's repository runs.
+
+### Keeping the registry within the free plan
+
+```yaml
+name: Registry cleanup
+
+on:
+  schedule:
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+
+jobs:
+  cleanup:
+    permissions:
+      packages: write
+      statuses: read
+    uses: cgf-platform/shared-workflows/.github/workflows/registry-cleanup.yml@v4.1.0
+    with:
+      package-name: order-service
+      dry-run: false   # only once a dry run's summary has been read
+```
+
+`registry-cleanup` deletes the package versions last updated more than `max-age-days`
+(30) ago whose tags are all `main-*`, or that have none. It is a dry run unless
+`dry-run: false`: the run summary lists what would go and nothing is deleted. Deleting
+with the `GITHUB_TOKEN` also needs the calling repository to hold the **Admin** role on
+the package (package settings, *Manage Actions access*). GitHub documents that a
+repository whose workflow publishes a package is granted that role; with a reusable
+publish workflow, check on the package's settings that the calling repository holds it
+before the first `dry-run: false`. Without it the delete is refused and the job names the
+setting. GitHub documents deletion with the `GITHUB_TOKEN` as a public preview.
+
 ## Inputs
 
 **`service-validate`** — `service-name` (required), `java-version` (empty: read
@@ -163,6 +232,14 @@ relative and resolve inside the checkout, so an absolute path or a `..` or symli
 escape fails the job before anything runs), `severity-cutoff`,
 `vulnerability-exceptions-file`, `timeout-minutes` (`30`). Outputs `image`, `digest`.
 No secrets.
+
+**`main-guard`** — `sha` (empty: every commit of the push; a full commit SHA on a manual
+run, and only that commit). No secrets. Callers grant `contents: read`,
+`pull-requests: read`, `checks: read`, `issues: write`.
+
+**`registry-cleanup`** — `package-name` (required), `max-age-days` (`30`), `dry-run`
+(`true`). No secrets. Callers grant `packages: write` and `statuses: read`; deleting also
+needs the Admin role on the package (see [Usage](#keeping-the-registry-within-the-free-plan)).
 
 **`library-validate`** / **`library-publish`** — for Gradle libraries and plugins
 published to GitHub Packages (`build-conventions`, `platform-starters`,
@@ -246,6 +323,13 @@ could fail without stopping the job.
 `docker-release` predates this rule and pushes without a scan; see the
 [changelog](CHANGELOG.md).
 
+**A cleanup deletes only what it can prove is disposable.** `registry-cleanup` deletes a
+version only when it is older than the cutoff, every tag it carries is `main-*` (or it
+has none), it is not the most recent image whose commit carries `dev/healthy`, and no
+kept image index references it. A tag it does not know (`v1.2.3`, `main`, `latest`)
+keeps the version. An image index it needs and cannot read stops the job before
+anything is deleted.
+
 **Everything is pinned.** Third-party actions by commit SHA with a version
 comment; consumers pin this repo by immutable tag. There is deliberately no
 moving `v2` alias — a moving tag is `@master` with better manners.
@@ -261,6 +345,8 @@ moving `v2` alias — a moving tag is `@master` with better manners.
     vulnerability-gate/       renders Grype SARIF, then gates on severity
     scan-report-check/        fails when the scan left no readable SARIF report (publish)
     image-check/              runs an app's image check script, confined to its checkout
+    main-guard/               classifies pushed commits, opens a `main-guard` issue per bad one
+    registry-cleanup/         deletes old main-* package versions, keeps what may deploy
     validate-release-version/ strict semver check + "release must be new", env-only
   workflows/
     service-validate.yml      PR build, no write scope
@@ -269,6 +355,8 @@ moving `v2` alias — a moving tag is `@master` with better manners.
     docker-release.yml        the same release flow for Dockerfile apps
     service-publish.yml       every push to main: build once, scan, push main-<sha> and main
     docker-publish.yml        the same publication for Dockerfile apps
+    main-guard.yml            every push to main: flag commits without a green, merged PR
+    registry-cleanup.yml      scheduled: delete main-* images older than 30 days (dry run first)
     library-validate.yml      PR build for a Gradle library
     library-publish.yml       manual versioned publish of a Gradle library
     ci.yml                    this repo's own CI (not reusable)

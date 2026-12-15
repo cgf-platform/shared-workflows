@@ -1,0 +1,71 @@
+name: registry-cleanup
+
+# Keeps a product's GHCR package within the free plan's storage. Deletes the versions
+# last updated more than `max-age-days` ago whose tags are all `main-*` (or that have
+# none), and never:
+# - a version with any other tag (`v1.2.3`, the `main` alias, `latest`, ...);
+# - the most recent image whose commit carries the commit status `dev/healthy`;
+# - a manifest that a kept image index references (platform images, attestations).
+#
+# `dry-run` is true by default: the run summary lists what would be deleted and nothing
+# is. Read one dry run's summary before passing `dry-run: false`.
+#
+# Callers must grant exactly:
+#   permissions:
+#     packages: write   # list and delete the package's versions, read image indexes
+#     statuses: read    # find the commits that carry dev/healthy
+# No secrets. Deleting with the GITHUB_TOKEN also needs the calling repository to hold
+# the Admin role on the package (package settings, Manage Actions access). GitHub grants
+# it to a repository whose workflow publishes the package; with a reusable publish
+# workflow, check it there. Without it the delete fails and the job says so.
+
+on:
+  workflow_call:
+    inputs:
+      package-name:
+        description: Container package name; the image is ghcr.io/<owner>/<package-name>
+        required: true
+        type: string
+      max-age-days:
+        description: Versions last updated more than this many days ago may be deleted.
+        required: false
+        type: number
+        default: 30
+      dry-run:
+        description: true lists what would be deleted and deletes nothing; false deletes.
+        required: false
+        type: boolean
+        default: true
+
+# One cleanup per package at a time. A queued run that a newer one replaces is no loss.
+concurrency:
+  group: registry-cleanup-${{ inputs.package-name }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  cleanup:
+    name: Clean up ${{ inputs.package-name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      packages: write   # list and delete versions, read image indexes
+      statuses: read    # find the commits that carry dev/healthy
+    steps:
+      # Image indexes are read from the registry to keep the manifests a kept index
+      # references. Nothing from the caller's repository runs in this job.
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Delete old main-* images
+        uses: cgf-platform/shared-workflows/.github/actions/registry-cleanup@v4.0.0
+        with:
+          package-name: ${{ inputs.package-name }}
+          max-age-days: ${{ inputs.max-age-days }}
+          dry-run: ${{ inputs.dry-run }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}

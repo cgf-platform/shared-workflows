@@ -1,0 +1,52 @@
+name: main-guard
+
+# Stands in for branch protection, which GitHub's free plan does not offer on private
+# repositories. Developers work in forks and only the CTO merges; this checks, on every
+# push to the guarded branch, that each pushed commit came through a pull request merged
+# into that branch whose checks did not fail. Each commit that did not gets an issue
+# labelled `main-guard` (never a second while one is open), and the job fails.
+#
+# On a push it checks every commit in before..after; after a force push, only the new
+# head. A manual run checks the one commit passed as `sha`. It reads the GitHub API only:
+# no checkout, and nothing from the caller's repository runs here.
+#
+# Callers must grant exactly:
+#   permissions:
+#     contents: read        # compare the push range
+#     pull-requests: read   # the merged pull request of each commit
+#     checks: read          # the check runs of that pull request's head
+#     issues: write         # open the issue, and create the label if missing
+# No secrets.
+#
+# No concurrency group: GitHub drops a queued run when a newer one arrives, and a
+# dropped run would leave its push unchecked.
+
+on:
+  workflow_call:
+    inputs:
+      sha:
+        description: >-
+          Full SHA of one commit to check, for a manual run. Empty (default) checks every
+          commit of the push that triggered the caller.
+        required: false
+        type: string
+        default: ""
+
+permissions: {}
+
+jobs:
+  guard:
+    name: Check how commits reached ${{ github.ref_name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read        # compare before..after
+      pull-requests: read   # the merged pull request of each commit
+      checks: read          # its head's check runs
+      issues: write         # open the issue, create the label if missing
+    steps:
+      - name: Classify the commits
+        uses: cgf-platform/shared-workflows/.github/actions/main-guard@v4.0.0
+        with:
+          sha: ${{ inputs.sha }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}

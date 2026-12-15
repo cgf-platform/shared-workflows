@@ -1,0 +1,333 @@
+#!/usr/bin/env python3
+"""Delete the old `main-*` images of a GHCR package, keeping anything that may still deploy.
+
+GitHub's free plan has 500 MB of package storage, and a product that publishes every
+push to main as `main-<sha>` fills it. This deletes the package versions last updated
+more than MAX_AGE_DAYS ago (30) that are disposable: all their tags are `main-*`, or
+they have none.
+
+Never deleted, whatever their age:
+- a version with any other tag: `v1.2.3` (a release), the `main` alias the image
+  updater follows, `latest`, a bare version number;
+- the most recent image whose commit carries the commit status `dev/healthy` in state
+  success: the last image known to run healthy in development, the rollback target;
+- a manifest that a kept image index references. The per-platform images and the
+  attestations of a multi-platform or attested image are untagged versions of their
+  own; deleting them would break the tagged image.
+
+Age counts from `updated_at`, not `created_at`, so an identical image that a newer
+commit re-tagged counts as young; where the two are equal it makes no difference.
+
+DRY_RUN is `true` unless set to `false`; anything else fails the job. A dry run lists
+what it would delete and deletes nothing, so a wrong setting or a missing permission
+costs nothing. Deleting with the GITHUB_TOKEN needs the calling repository to hold the
+Admin role on the package (see the error message when GitHub refuses).
+
+Inputs (environment): GH_TOKEN, PACKAGE_NAME, MAX_AGE_DAYS, DRY_RUN, GITHUB_REPOSITORY
+(whose commits carry dev/healthy), GITHUB_REPOSITORY_OWNER (the organisation owning the
+package), GITHUB_API_URL, GITHUB_STEP_SUMMARY. Reading image indexes runs
+`docker buildx imagetools inspect`, so the job logs in to ghcr.io first.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+HEALTHY_CONTEXT = "dev/healthy"
+DISPOSABLE_TAG_PREFIX = "main-"
+MAIN_TAG = re.compile(r"main-([0-9a-f]{40}|[0-9a-f]{64})")
+DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+PACKAGE_NAME = re.compile(r"[a-z0-9]+(?:[._-][a-z0-9]+)*(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*")
+PER_PAGE = "per_page=100"
+MANIFEST_TIMEOUT_SECONDS = 120
+
+
+def select_deletions(
+    versions: list[dict], protected_digests: set[str], now: datetime, max_age_days: int = 30
+) -> list[dict]:
+    """The versions to delete, in the order given: old, disposable and not protected."""
+    cutoff = now - timedelta(days=max_age_days)
+    return [
+        version
+        for version in versions
+        if version["name"] not in protected_digests
+        and all(tag.startswith(DISPOSABLE_TAG_PREFIX) for tag in tags_of(version))
+        and last_update(version) < cutoff
+    ]
+
+
+def tags_of(version: dict) -> list[str]:
+    return list(version.get("metadata", {}).get("container", {}).get("tags") or [])
+
+
+def last_update(version: dict) -> datetime:
+    return datetime.fromisoformat(version["updated_at"].replace("Z", "+00:00"))
+
+
+def child_digests(manifest: dict) -> set[str]:
+    """The manifests an image index references; none for a single image manifest."""
+    return {entry["digest"] for entry in manifest.get("manifests") or [] if "digest" in entry}
+
+
+class CleanupError(Exception):
+    """Stops the cleanup; the message says what was wrong."""
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, method: str, url: str, detail: str) -> None:
+        super().__init__(f"{method} {url} failed: HTTP {status} {detail}".rstrip())
+        self.status = status
+
+
+class GitHub:
+    """The REST API with the job's token: one request, or every page of a list."""
+
+    NEXT_LINK = re.compile(r'<([^>]+)>;\s*rel="next"')
+    TIMEOUT_SECONDS = 30
+
+    def __init__(self, token: str, api_url: str) -> None:
+        self._token = token
+        self._api_url = api_url.rstrip("/")
+
+    def get(self, path: str) -> Any:
+        return self._request("GET", f"{self._api_url}/{path}")[0]
+
+    def get_list(self, path: str) -> list[Any]:
+        items: list[Any] = []
+        url: str | None = f"{self._api_url}/{path}"
+        while url:
+            page, link = self._request("GET", url)
+            items.extend(page)
+            url = self._next_page(link)
+        return items
+
+    def delete(self, path: str) -> None:
+        self._request("DELETE", f"{self._api_url}/{path}")
+
+    def _next_page(self, link: str) -> str | None:
+        match = self.NEXT_LINK.search(link)
+        if not match:
+            return None
+        url = match.group(1)
+        # The token goes with every request: never to a host the API did not name as itself.
+        if not url.startswith(f"{self._api_url}/"):
+            raise ApiError(0, "GET", url, f"next page is outside {self._api_url}")
+        return url
+
+    def _request(self, method: str, url: str) -> tuple[Any, str]:
+        request = urllib.request.Request(
+            url,
+            method=method,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {self._token}",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "User-Agent": "cgf-platform-shared-workflows",
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self.TIMEOUT_SECONDS) as response:
+                raw = response.read()
+                return (json.loads(raw) if raw else None), response.headers.get("Link", "")
+        except urllib.error.HTTPError as error:
+            raise ApiError(error.code, method, url, _error_message(error)) from error
+        except urllib.error.URLError as error:
+            raise ApiError(0, method, url, str(error.reason)) from error
+
+
+def _error_message(error: urllib.error.HTTPError) -> str:
+    raw = error.read().decode("utf-8", errors="replace")
+    try:
+        return str(json.loads(raw).get("message", raw))[:300]
+    except (ValueError, AttributeError):
+        return raw[:300]
+
+
+@dataclass(frozen=True)
+class Settings:
+    token: str
+    organisation: str
+    repository: str
+    package: str
+    max_age_days: int
+    dry_run: bool
+    api_url: str
+
+    @property
+    def image(self) -> str:
+        return f"ghcr.io/{self.organisation.lower()}/{self.package}"
+
+    @property
+    def versions_path(self) -> str:
+        package = urllib.parse.quote(self.package, safe="")
+        return f"orgs/{self.organisation}/packages/container/{package}/versions"
+
+
+def read_settings(env: Mapping[str, str]) -> Settings:
+    token = env.get("GH_TOKEN", "")
+    if not token:
+        raise CleanupError("GH_TOKEN is empty: pass the job's GITHUB_TOKEN as github-token.")
+    package = env.get("PACKAGE_NAME", "")
+    if not PACKAGE_NAME.fullmatch(package):
+        raise CleanupError(
+            f"package-name '{package}' is not a container package name (lowercase letters, "
+            f"digits, '.', '_', '-' and '/' between names)."
+        )
+    raw_age = env.get("MAX_AGE_DAYS", "30")
+    if not raw_age.isdigit() or int(raw_age) < 1:
+        raise CleanupError(f"max-age-days '{raw_age}' is not a whole number of days, 1 or more.")
+    raw_dry_run = env.get("DRY_RUN", "true")
+    if raw_dry_run not in ("true", "false"):
+        raise CleanupError(f"dry-run '{raw_dry_run}' is neither 'true' nor 'false'.")
+    return Settings(
+        token=token,
+        organisation=env["GITHUB_REPOSITORY_OWNER"],
+        repository=env["GITHUB_REPOSITORY"],
+        package=package,
+        max_age_days=int(raw_age),
+        dry_run=raw_dry_run == "true",
+        api_url=env.get("GITHUB_API_URL", "https://api.github.com").rstrip("/"),
+    )
+
+
+def most_recent_healthy(api: GitHub, repository: str, versions: list[dict]) -> dict | None:
+    """The most recently updated version one of whose `main-<sha>` commits is dev/healthy."""
+    for version in sorted(versions, key=last_update, reverse=True):
+        for tag in tags_of(version):
+            match = MAIN_TAG.fullmatch(tag)
+            if match and is_healthy(api, repository, match.group(1)):
+                return version
+    return None
+
+
+def is_healthy(api: GitHub, repository: str, sha: str) -> bool:
+    try:
+        combined = api.get(f"repos/{repository}/commits/{sha}/status?{PER_PAGE}")
+    except ApiError as error:
+        # 404 or 422: GitHub no longer knows the commit (history rewritten), so it carries
+        # no status. Anything else is a failure to read, not an answer.
+        if error.status in (404, 422):
+            print(f"Commit {sha} is unknown to GitHub ({error}); it carries no {HEALTHY_CONTEXT}.")
+            return False
+        raise
+    return any(
+        status.get("context") == HEALTHY_CONTEXT and status.get("state") == "success"
+        for status in combined.get("statuses", [])
+    )
+
+
+def read_manifest(image: str, digest: str) -> dict:
+    if not DIGEST.fullmatch(digest):
+        raise CleanupError(f"package version '{digest}' is not a sha256 digest.")
+    reference = f"{image}@{digest}"
+    try:
+        result = subprocess.run(
+            ["docker", "buildx", "imagetools", "inspect", "--raw", reference],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=MANIFEST_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise CleanupError(f"cannot read the manifest of {reference}: {error}") from error
+    if result.returncode != 0:
+        raise CleanupError(
+            f"cannot read the manifest of {reference} (is the job logged in to ghcr.io?): "
+            f"{result.stderr.strip()}"
+        )
+    try:
+        manifest = json.loads(result.stdout)
+    except ValueError as error:
+        raise CleanupError(f"the manifest of {reference} is not JSON: {error}") from error
+    if not isinstance(manifest, dict):
+        raise CleanupError(f"the manifest of {reference} is not a JSON object.")
+    return manifest
+
+
+def plan_deletions(api: GitHub, settings: Settings, versions: list[dict]) -> tuple[list[dict], dict | None]:
+    """The versions to delete, and the dev/healthy version kept as the rollback target."""
+    healthy = most_recent_healthy(api, settings.repository, versions)
+    protected = {healthy["name"]} if healthy else set()
+    now = datetime.now(timezone.utc)
+    deletions = select_deletions(versions, protected, now, settings.max_age_days)
+    # Only an untagged version can be a kept index's manifest, so only then are indexes read.
+    if any(not tags_of(version) for version in deletions):
+        deleting = {version["id"] for version in deletions}
+        for version in versions:
+            if tags_of(version) and version["id"] not in deleting:
+                protected |= child_digests(read_manifest(settings.image, version["name"]))
+        deletions = select_deletions(versions, protected, now, settings.max_age_days)
+    return deletions, healthy
+
+
+def summary_lines(settings: Settings, versions: list[dict], deletions: list[dict], healthy: dict | None) -> list[str]:
+    criteria = f"last updated more than {settings.max_age_days} days ago, tagged only `main-*` or untagged"
+    if settings.dry_run:
+        outcome = f"**Dry run: nothing was deleted.** {len(deletions)} of {len(versions)} versions would be ({criteria})."
+    else:
+        outcome = f"**Deleted {len(deletions)} of {len(versions)} versions** ({criteria})."
+    if healthy:
+        kept = f"Kept as the most recent `{HEALTHY_CONTEXT}` image: `{healthy['name']}` ({', '.join(tags_of(healthy))})."
+    else:
+        kept = f"No image's commit carries `{HEALTHY_CONTEXT}`, so none is kept for it."
+    lines = [f"### Registry cleanup: `{settings.image}`", "", outcome, "", kept, ""]
+    if deletions:
+        lines += ["| Version | Tags | Last updated |", "| --- | --- | --- |"]
+        lines += [
+            f"| `{v['name']}` | {', '.join(f'`{t}`' for t in tags_of(v)) or 'untagged'} | {v['updated_at']} |"
+            for v in deletions
+        ]
+    return lines + [""]
+
+
+def write_summary(lines: list[str]) -> None:
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a", encoding="utf-8") as handle:
+            handle.write("\n".join(lines) + "\n")
+
+
+def delete_versions(api: GitHub, settings: Settings, deletions: list[dict]) -> None:
+    for count, version in enumerate(deletions):
+        try:
+            api.delete(f"{settings.versions_path}/{version['id']}")
+        except ApiError as error:
+            raise CleanupError(
+                f"{error}. Deleted {count} of {len(deletions)} before this. Deleting with the "
+                f"GITHUB_TOKEN needs the Admin role on the package: package settings, Manage "
+                f"Actions access, give {settings.repository} the Admin role."
+            ) from error
+        print(f"Deleted {version['name']} ({', '.join(tags_of(version)) or 'untagged'}).")
+
+
+def main() -> int:
+    try:
+        settings = read_settings(os.environ)
+        api = GitHub(settings.token, settings.api_url)
+        versions = api.get_list(f"{settings.versions_path}?{PER_PAGE}")
+        deletions, healthy = plan_deletions(api, settings, versions)
+        if not settings.dry_run:
+            delete_versions(api, settings, deletions)
+    except (CleanupError, ApiError) as error:
+        print(f"::error title=Registry cleanup failed::{error}")
+        write_summary(["### Registry cleanup", "", f"**Failed.** {error}", ""])
+        return 1
+    write_summary(summary_lines(settings, versions, deletions, healthy))
+    verb = "would be deleted (dry run)" if settings.dry_run else "deleted"
+    print(f"{len(deletions)} version(s) of {settings.image} {verb}.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

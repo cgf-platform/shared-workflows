@@ -21,6 +21,10 @@ Neither cuts a version or a GitHub Release: they serve products that release lat
 retagging a digest that already ran, never by rebuilding. No existing workflow changes,
 so this is a MINOR.
 
+Two more stand in for what GitHub's free plan lacks on private repositories: `main-guard`
+flags the commits that reach `main` without a green, merged pull request, and
+`registry-cleanup` deletes old `main-*` images to keep the package storage in bounds.
+
 **New**
 - **`service-publish`**: `./gradlew --no-daemon build bootBuildImage` in one invocation,
   image facts, scan, vulnerability gate, then push. Inputs `image-name` (required),
@@ -55,6 +59,24 @@ so this is a MINOR.
   `continue-on-error` from the scan to the alias; and no registry write it recognises
   (listed in the test) other than the push and the alias. Each mistake it guards against
   is itself tested on an edited copy of the workflow.
+- **`main-guard`**: on a push, classifies every commit in `before..after` (after a force
+  push, the new head only, with a warning; on a manual run, the commit given as `sha`) as
+  `OK`, `NO_MERGED_PULL` or `FAILED_CHECKS`, writes the verdicts to the run summary, and
+  opens one issue labelled `main-guard` per flagged commit, never a second while one is
+  open, then fails. The check runs judged are the merged pull request's head's; none at
+  all passes, a completed one that is not success, neutral or skipped fails. Input `sha`.
+  No secrets; callers grant `contents: read`, `pull-requests: read`, `checks: read`,
+  `issues: write`.
+- **`registry-cleanup`**: deletes the versions of `ghcr.io/<owner>/<package-name>` last
+  updated more than `max-age-days` (`30`) ago whose tags are all `main-*` or that have
+  none; never a version with any other tag (`v*`, `main`, `latest`), the most recent image
+  whose commit carries the `dev/healthy` commit status, or a manifest that a kept image
+  index references. `dry-run` is `true` by default. No secrets; callers grant
+  `packages: write` and `statuses: read`, and deleting needs the calling repository to
+  hold the Admin role on the package.
+- **`tests/test_main_guard.py`** and **`tests/test_registry_cleanup.py`**: the verdicts,
+  the push range, the issue and label handling, the selection and every kept case, the
+  dry run, and the settings that fail closed.
 
 **Known issue, not fixed here: `docker-release` publishes without a scan.** It builds
 and pushes in one step and has no vulnerability scan or gate at all, so a Dockerfile
