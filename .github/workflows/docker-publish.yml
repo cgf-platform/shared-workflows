@@ -8,8 +8,9 @@ name: docker-publish
 # output and the deployment identity; the tags are aliases. No version and no GitHub
 # Release: a later release retags a digest that already ran, it does not rebuild.
 #
-# Nothing reaches the registry before the vulnerability gate has passed: the login,
-# the push and the alias all come after it (tests/test_publish_order.py).
+# The scan, the report check and the gate run unconditionally, and the login, the push
+# and the alias come after them; the push sends only the image ID that was scanned
+# (tests/test_publish_order.py). The late login is defence in depth: see the login step.
 #
 # Callers must grant exactly:
 #   permissions:
@@ -130,21 +131,26 @@ jobs:
         with:
           image-ref: ${{ env.IMAGE }}:${{ env.TAG }}
 
-      # The app's own acceptance of its image (user, routes, headers). It runs before
-      # the registry login, so it holds no credential to push with.
+      # The app's own acceptance of its image (user, routes, headers). The path must
+      # resolve inside the app's checkout. It runs before the registry login (defence in
+      # depth only: see the login step).
       - name: Run the image check
         id: image-check
         if: ${{ inputs.image-check != '' }}
-        env:
-          IMAGE_CHECK: ${{ inputs.image-check }}
+        uses: cgf-platform/shared-workflows/.github/actions/image-check@v4.0.0
+        with:
+          script: ${{ inputs.image-check }}
+          image-ref: ${{ env.IMAGE }}:${{ env.TAG }}
+
+      # The ID of the exact local image about to be scanned. The push step refuses to
+      # push if the tag names anything else by then.
+      - name: Record the image ID
+        id: image-id
         run: |
           set -euo pipefail
-          if [ ! -f "$IMAGE_CHECK" ]; then
-            echo "::error title=Image check not found::image-check '$IMAGE_CHECK' is not a file in $GITHUB_REPOSITORY."
-            exit 1
-          fi
-          image_ref="$IMAGE:$TAG"
-          IMAGE="$image_ref" "./$IMAGE_CHECK" "$image_ref"
+          image_id=$(docker image inspect --format '{{.Id}}' "$IMAGE:$TAG")
+          echo "id=$image_id" >> "$GITHUB_OUTPUT"
+          echo "Scanning $IMAGE:$TAG, image $image_id"
 
       # Scanned before the push, so a failing image is never published. The bytes
       # scanned are the bytes the digest will address.
@@ -184,8 +190,11 @@ jobs:
           severity-cutoff: ${{ inputs.severity-cutoff }}
           exceptions-file: ${{ inputs.vulnerability-exceptions-file }}
 
-      # After the gate: nothing that ran before it, the image check included, had a
-      # registry credential to push with.
+      # The registry credential is written only after the gate. Defence in depth, not
+      # isolation: the GITHUB_TOKEN with packages: write is granted to the whole job, and
+      # a process an earlier step left running (a container the image check started, for
+      # one) could read the credential once written. A separate push job would isolate
+      # it; that is a platform decision.
       - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -193,12 +202,20 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # The digest is read back from the registry, not from the local engine: it is
-      # what deploys, so a push without one fails rather than output nothing.
+      # Pushes only the image that was scanned: the tag must still name the image ID
+      # recorded before the scan. The digest is read back from the registry, not from
+      # the local engine: it is what deploys, so a push without one fails.
       - name: Push main-<sha> and read its digest
         id: push
+        env:
+          SCANNED_ID: ${{ steps.image-id.outputs.id }}
         run: |
           set -euo pipefail
+          current_id=$(docker image inspect --format '{{.Id}}' "$IMAGE:$TAG") || current_id=""
+          if [ -z "$SCANNED_ID" ] || [ "$current_id" != "$SCANNED_ID" ]; then
+            echo "::error title=Image changed after the scan::$IMAGE:$TAG is now '${current_id:-missing}', not the scanned image '${SCANNED_ID:-unrecorded}'. Refusing to push bytes that were not scanned."
+            exit 1
+          fi
           docker push "$IMAGE:$TAG"
           digest=$(docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{json .Manifest}}' \
                    | jq -r '.digest // empty') || digest=""

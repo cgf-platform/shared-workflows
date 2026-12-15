@@ -22,11 +22,11 @@ retagging a digest that already ran, never by rebuilding. No existing workflow c
 so this is a MINOR.
 
 **New**
-- **`service-publish`**: `./gradlew build bootBuildImage` in one invocation, image
-  facts, scan, vulnerability gate, then push. Inputs `image-name` (required),
+- **`service-publish`**: `./gradlew --no-daemon build bootBuildImage` in one invocation,
+  image facts, scan, vulnerability gate, then push. Inputs `image-name` (required),
   `java-version`, `severity-cutoff` (`high`), `vulnerability-exceptions-file`,
   `timeout-minutes` (`45`). Optional secrets `GPR_USER` / `GPR_KEY`, read-only: they are
-  the only credential the build sees. Callers grant `contents: read` and
+  the only credential the build step is given. Callers grant `contents: read` and
   `packages: write`. Needs the Spring Boot Gradle plugin 4.1 or later
   (`bootBuildImage --environment`).
 - **`docker-publish`**: build with `load: true`, the app's own `image-check` script when
@@ -34,20 +34,27 @@ so this is a MINOR.
   `image-check`, `severity-cutoff`, `vulnerability-exceptions-file`, `timeout-minutes`
   (`30`). No secrets; callers grant `contents: read` and `packages: write`.
 - **Both** output `image` and `digest`, the digest read back from the registry after the
-  push (no digest fails the job); keep the SBOM 7 days as a run artifact; label the image
+  push (no digest fails the job); push only the image ID recorded before the scan (a
+  changed tag fails the job); keep the SBOM 7 days as a run artifact; label the image
   with `org.opencontainers.image.source` and `.revision`, so the GHCR package is linked to
   the calling repository and that repository's `GITHUB_TOKEN` can push to it; log in to
-  the registry only after the gate; and refuse to run from any ref but `main`.
+  the registry only after the gate, as defence in depth (the token is granted to the
+  whole job); and refuse to run from any ref but `main`.
+- **`image-check`** composite action: runs the app's image check script only if its path
+  is relative and resolves inside the checkout (`..` and symlinks followed); an absolute
+  path or an escape fails the job before anything runs.
 - **`scan-report-check`** composite action: fails the job, naming the cause in the log
   and the run summary, when the scan left no report, an empty one, or one that is not
   SARIF (a JSON object whose `runs` each name their tool and list their results). Both
   publish workflows run it between the scan and the gate, so they fail closed: the
   vulnerability gate alone passes when it finds no report. The gate itself is unchanged.
-- **`tests/test_publish_order.py`** pins the order: the report check after the scan and
-  before the gate and the push, the push after the gate, the `main` alias after the push,
-  the login after the gate; no `continue-on-error` on the scan, the check, the gate or the
-  push; nothing else writes to the registry. Each mistake it guards against is itself
-  tested on an edited copy of the workflow.
+- **`tests/test_publish_order.py`** parses both workflows (Ruby's standard YAML library)
+  and pins: the image ID recorded before the scan; the report check after the scan and
+  before the gate and the push; the push after the gate; the `main` alias after the push;
+  the login after the gate; no `if:` on the scan, the check or the gate; no
+  `continue-on-error` from the scan to the alias; and no registry write it recognises
+  (listed in the test) other than the push and the alias. Each mistake it guards against
+  is itself tested on an edited copy of the workflow.
 
 **Known issue, not fixed here: `docker-release` publishes without a scan.** It builds
 and pushes in one step and has no vulnerability scan or gate at all, so a Dockerfile

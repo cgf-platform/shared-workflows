@@ -112,8 +112,16 @@ A Dockerfile app calls `docker-publish.yml` the same way, with no secrets, and m
 `image-check: scripts/verify-image.sh`. Both build the image once, scan it, and only
 then push it as `main-<sha>` and move the `main` alias. They expose `image` and
 `digest`; consume the digest. They refuse to run from any ref but `refs/heads/main`.
-`GPR_KEY` stays read-only here: it is the only credential the build sees, and the push
-token reaches the job only after the vulnerability gate.
+`GPR_KEY` stays read-only here: it is the only credential the build step is given.
+Logging in to the registry only after the vulnerability gate is defence in depth, not
+isolation: the job's `GITHUB_TOKEN` (with `packages: write`) is granted to the whole job,
+and a process an earlier step leaves running can outlive that step and read the
+credential once it is written. `service-publish` runs Gradle with `--no-daemon` for that
+reason. Isolating the push in its own job is a platform decision, not made here.
+
+Both use the GitHub Actions cache (Gradle's, Buildx's `type=gha`). The cache is safe
+only while no workflow that runs with the default branch's cache scope
+(`pull_request_target`, `workflow_run`) executes untrusted code in the caller's repo.
 
 Publications of one image queue in the order their calling jobs start. A caller whose
 workflow runs other jobs before `publish` also sets `concurrency` on that workflow
@@ -150,7 +158,9 @@ reach Paketo's image-labels buildpack through `bootBuildImage --environment`
 
 **`docker-publish`** — `image-name` (required), `context` (`.`), `image-check` (empty:
 path of an executable script in the app repo, run before the scan and the push with
-`IMAGE` set to the local image, which is also its first argument), `severity-cutoff`,
+`IMAGE` set to the local image, which is also its first argument; the path must be
+relative and resolve inside the checkout, so an absolute path or a `..` or symlink
+escape fails the job before anything runs), `severity-cutoff`,
 `vulnerability-exceptions-file`, `timeout-minutes` (`30`). Outputs `image`, `digest`.
 No secrets.
 
@@ -223,13 +233,16 @@ is blocked with no way to see why. The gate always writes the finding table to t
 run summary first.
 
 **Scan before push, and fail closed.** The publish workflows build into the runner's
-engine, scan, check that the scan left a readable SARIF report, gate, and only then
-log in to the registry and push; `main` moves last, and only to the digest just pushed.
-The report check exists because the gate alone passes when it finds no report.
-[`tests/test_publish_order.py`](tests/test_publish_order.py) fails if the login or
-anything that writes to the registry moves above the gate, if the report check leaves
-its place between the scan and the gate, or if the scan, the check, the gate or the
-push could fail without stopping the job.
+engine, record the image ID, scan, check that the scan left a readable SARIF report,
+gate, and only then log in to the registry and push the image whose ID was recorded;
+`main` moves last, and only to the digest just pushed. The report check exists because
+the gate alone passes when it finds no report. The late login is defence in depth (see
+[Usage](#publishing-every-push-to-main-without-a-version)).
+[`tests/test_publish_order.py`](tests/test_publish_order.py) parses the workflows and
+fails if a registry write it recognises (listed in the test) or the login moves above
+the gate, if the ID record, the scan, the report check and the gate leave that order,
+if any of those three carries an `if:`, or if a step from the scan to the `main` alias
+could fail without stopping the job.
 `docker-release` predates this rule and pushes without a scan; see the
 [changelog](CHANGELOG.md).
 
@@ -247,6 +260,7 @@ moving `v2` alias — a moving tag is `@master` with better manners.
     image-facts/              size, platform, run-as user, JDK-vs-JRE, buildpacks
     vulnerability-gate/       renders Grype SARIF, then gates on severity
     scan-report-check/        fails when the scan left no readable SARIF report (publish)
+    image-check/              runs an app's image check script, confined to its checkout
     validate-release-version/ strict semver check + "release must be new", env-only
   workflows/
     service-validate.yml      PR build, no write scope
@@ -278,7 +292,9 @@ Every service runs code from here, so a mistake in a workflow is a fleet-wide
 incident. [`ci.yml`](.github/workflows/ci.yml) runs on every pull request:
 
 - `python3 -m unittest discover -s tests -v`, the behaviour tests for the helper scripts
-  and the order of the publish steps.
+  and the order of the publish steps. The order test parses the workflows with Ruby's
+  standard YAML library, which the runner image ships (Python's has none); without
+  `ruby` it fails rather than skips.
 - **actionlint** (which also runs shellcheck over every `run:` block), pinned by digest.
 - **zizmor**, a security audit of workflows and composite actions. Policy:
   [`.github/zizmor.yml`](.github/zizmor.yml). Inputs, secrets and the actor reach
