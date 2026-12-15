@@ -327,8 +327,9 @@ could fail without stopping the job.
 version only when it is older than the cutoff, every tag it carries is `main-*` (or it
 has none), it is not the most recent image whose commit carries `dev/healthy`, and no
 kept image index references it. A tag it does not know (`v1.2.3`, `main`, `latest`)
-keeps the version. An image index it needs and cannot read stops the job before
-anything is deleted.
+keeps the version, and so do tags GitHub did not report. An image index it needs and
+cannot read stops the job before anything is deleted, and indexes go before their
+manifests, so a run stopped half-way leaves orphans, never a broken tagged image.
 
 **Everything is pinned.** Third-party actions by commit SHA with a version
 comment; consumers pin this repo by immutable tag. There is deliberately no

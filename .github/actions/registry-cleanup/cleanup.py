@@ -61,14 +61,20 @@ def select_deletions(
     return [
         version
         for version in versions
-        if version["name"] not in protected_digests
-        and all(tag.startswith(DISPOSABLE_TAG_PREFIX) for tag in tags_of(version))
-        and last_update(version) < cutoff
+        if version["name"] not in protected_digests and is_disposable(version) and last_update(version) < cutoff
     ]
 
 
-def tags_of(version: dict) -> list[str]:
-    return list(version.get("metadata", {}).get("container", {}).get("tags") or [])
+def tags_of(version: dict) -> list[str] | None:
+    """The version's tags, [] when it has none, None when GitHub did not report them."""
+    tags = version.get("metadata", {}).get("container", {}).get("tags")
+    return list(tags) if isinstance(tags, list) else None
+
+
+def is_disposable(version: dict) -> bool:
+    """Every tag is main-*, or there is none. Tags GitHub did not report keep the version."""
+    tags = tags_of(version)
+    return tags is not None and all(tag.startswith(DISPOSABLE_TAG_PREFIX) for tag in tags)
 
 
 def last_update(version: dict) -> datetime:
@@ -204,7 +210,7 @@ def read_settings(env: Mapping[str, str]) -> Settings:
 def most_recent_healthy(api: GitHub, repository: str, versions: list[dict]) -> dict | None:
     """The most recently updated version one of whose `main-<sha>` commits is dev/healthy."""
     for version in sorted(versions, key=last_update, reverse=True):
-        for tag in tags_of(version):
+        for tag in tags_of(version) or []:
             match = MAIN_TAG.fullmatch(tag)
             if match and is_healthy(api, repository, match.group(1)):
                 return version
@@ -261,14 +267,17 @@ def plan_deletions(api: GitHub, settings: Settings, versions: list[dict]) -> tup
     protected = {healthy["name"]} if healthy else set()
     now = datetime.now(timezone.utc)
     deletions = select_deletions(versions, protected, now, settings.max_age_days)
-    # Only an untagged version can be a kept index's manifest, so only then are indexes read.
-    if any(not tags_of(version) for version in deletions):
+    # Only an untagged version can be a kept index's manifest, so only then are indexes read:
+    # those of the kept versions that are tagged, or whose tags GitHub did not report.
+    if any(tags_of(version) == [] for version in deletions):
         deleting = {version["id"] for version in deletions}
         for version in versions:
-            if tags_of(version) and version["id"] not in deleting:
+            if version["id"] not in deleting and tags_of(version) != []:
                 protected |= child_digests(read_manifest(settings.image, version["name"]))
         deletions = select_deletions(versions, protected, now, settings.max_age_days)
-    return deletions, healthy
+    # Indexes (tagged) before manifests (untagged): a run stopped half-way leaves orphan
+    # manifests for the next run, never a tagged image missing its manifests.
+    return sorted(deletions, key=lambda version: tags_of(version) == []), healthy
 
 
 def summary_lines(settings: Settings, versions: list[dict], deletions: list[dict], healthy: dict | None) -> list[str]:
@@ -278,14 +287,14 @@ def summary_lines(settings: Settings, versions: list[dict], deletions: list[dict
     else:
         outcome = f"**Deleted {len(deletions)} of {len(versions)} versions** ({criteria})."
     if healthy:
-        kept = f"Kept as the most recent `{HEALTHY_CONTEXT}` image: `{healthy['name']}` ({', '.join(tags_of(healthy))})."
+        kept = f"Kept as the most recent `{HEALTHY_CONTEXT}` image: `{healthy['name']}` ({', '.join(tags_of(healthy) or [])})."
     else:
         kept = f"No image's commit carries `{HEALTHY_CONTEXT}`, so none is kept for it."
     lines = [f"### Registry cleanup: `{settings.image}`", "", outcome, "", kept, ""]
     if deletions:
         lines += ["| Version | Tags | Last updated |", "| --- | --- | --- |"]
         lines += [
-            f"| `{v['name']}` | {', '.join(f'`{t}`' for t in tags_of(v)) or 'untagged'} | {v['updated_at']} |"
+            f"| `{v['name']}` | {', '.join(f'`{t}`' for t in tags_of(v) or []) or 'untagged'} | {v['updated_at']} |"
             for v in deletions
         ]
     return lines + [""]
@@ -308,7 +317,7 @@ def delete_versions(api: GitHub, settings: Settings, deletions: list[dict]) -> N
                 f"GITHUB_TOKEN needs the Admin role on the package: package settings, Manage "
                 f"Actions access, give {settings.repository} the Admin role."
             ) from error
-        print(f"Deleted {version['name']} ({', '.join(tags_of(version)) or 'untagged'}).")
+        print(f"Deleted {version['name']} ({', '.join(tags_of(version) or []) or 'untagged'}).")
 
 
 def main() -> int:

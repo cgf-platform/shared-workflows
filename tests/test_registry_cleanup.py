@@ -100,6 +100,12 @@ class SelectDeletionsTest(unittest.TestCase):
 
                 self.assertEqual([], cleanup.select_deletions([tagged], set(), NOW))
 
+    def test_version_whose_tags_github_did_not_report_is_kept(self) -> None:
+        unknown = version(1, [], 90)
+        del unknown["metadata"]
+
+        self.assertEqual([], cleanup.select_deletions([unknown], set(), NOW))
+
     def test_exactly_max_age_is_kept(self) -> None:
         boundary = version(1, [f"main-{sha(1)}"], 30)
 
@@ -351,6 +357,29 @@ class MainTest(unittest.TestCase):
         result = self.run_cleanup(routes, DRY_RUN="false", manifests={digest(1): index(digest(2))})
 
         self.assertEqual(sorted([parent["id"], child["id"]]), sorted(result.api.deleted_ids()))
+
+    def test_an_index_is_deleted_before_its_manifests(self) -> None:
+        # Stopped half-way, the run leaves orphan manifests, never a tagged image without them.
+        child, parent = self.v(1, [], 40), self.v(2, [f"main-{sha(2)}"], 40)
+        routes = {
+            f"GET {VERSIONS}": [child, parent],
+            f"DELETE {VERSIONS}/{parent['id']}": None,
+            f"DELETE {VERSIONS}/{child['id']}": None,
+        }
+
+        result = self.run_cleanup(routes, DRY_RUN="false", manifests={digest(2): index(digest(1))})
+
+        self.assertEqual([parent["id"], child["id"]], result.api.deleted_ids())
+
+    def test_index_whose_tags_github_did_not_report_keeps_its_manifests(self) -> None:
+        unknown, child = self.v(1, [], 40), self.v(2, [], 40)
+        del unknown["metadata"]
+        routes = {f"GET {VERSIONS}": [unknown, child]}
+
+        result = self.run_cleanup(routes, DRY_RUN="false", manifests={digest(1): index(digest(2))})
+
+        self.assertEqual(0, result.exit_code)
+        self.assertEqual([], result.api.deleted_ids())
 
     def test_unreadable_index_fails_before_anything_is_deleted(self) -> None:
         release, orphan = self.v(1, ["v1.2.3"], 200), self.v(2, [], 200)
