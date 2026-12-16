@@ -63,7 +63,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Delete old main-* images
-        uses: cgf-platform/shared-workflows/.github/actions/registry-cleanup@v4.0.0
+        uses: cgf-platform/shared-workflows/.github/actions/registry-cleanup@v4.0.1
         with:
           package-name: ${{ inputs.package-name }}
           max-age-days: ${{ inputs.max-age-days }}

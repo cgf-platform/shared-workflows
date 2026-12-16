@@ -25,7 +25,7 @@ scan_report = importlib.util.module_from_spec(_spec)
 sys.modules["scan_report"] = scan_report
 _spec.loader.exec_module(scan_report)
 
-# What grype 0.118.0, the version anchore/scan-action v7.4.2 runs, writes for a scan
+# What grype 0.122.1, the version anchore/scan-action v7.4.3 runs, writes for a scan
 # that finds nothing.
 CLEAN_SCAN = {
     "version": "2.1.0",
@@ -35,7 +35,7 @@ CLEAN_SCAN = {
             "tool": {
                 "driver": {
                     "name": "grype",
-                    "version": "0.118.0",
+                    "version": "0.122.1",
                     "informationUri": "https://github.com/anchore/grype",
                 }
             },
