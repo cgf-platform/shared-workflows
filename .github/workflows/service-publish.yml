@@ -1,0 +1,270 @@
+name: service-publish
+
+# Publication on every push to main for a Spring Boot service, without a version.
+#
+# Builds and tests ONCE, packages that same output into an image, scans it, and only
+# then pushes it as main-<commit sha> and moves the `main` alias. The registry digest
+# is the job's output and the deployment identity; the tags are aliases. No version
+# and no GitHub Release: a later release retags a digest that already ran, it does
+# not rebuild. service-release stays for products that release by rebuilding.
+#
+# The scan, the report check and the gate run unconditionally, and the login, the push
+# and the alias come after them; the push sends only the image ID that was scanned
+# (tests/test_publish_order.py). The late login is defence in depth: see the login step.
+#
+# Callers must grant exactly:
+#   permissions:
+#     contents: read
+#     packages: write
+# and pass GPR_USER, GPR_KEY as secrets when the build resolves private packages
+# (never `secrets: inherit`). Needs the Spring Boot Gradle plugin 4.1 or later.
+
+on:
+  workflow_call:
+    inputs:
+      image-name:
+        description: Service name; the image is ghcr.io/<owner>/<image-name>
+        required: true
+        type: string
+      java-version:
+        description: >-
+          Temurin major version. Empty (default) reads `javaVersion` from the service's
+          gradle.properties so the JDK has a single source of truth, falling back to 21.
+        required: false
+        type: string
+        default: ""
+      severity-cutoff:
+        description: >-
+          Grype threshold that blocks the push. Paired with only-fixed, so a finding
+          with no available fix reports without blocking.
+        required: false
+        type: string
+        default: high
+      vulnerability-exceptions-file:
+        description: >-
+          Path, in the service repo, to a JSON list of time-boxed exceptions,
+          {id, owner, reason, expires: YYYY-MM-DD}. Absent file = no exceptions;
+          malformed file = the job fails; expired entry = the finding blocks again.
+        required: false
+        type: string
+        default: .github/vulnerability-exceptions.json
+      timeout-minutes:
+        required: false
+        type: number
+        default: 45
+    secrets:
+      GPR_USER:
+        description: GitHub Packages user that owns GPR_KEY
+        required: false
+      GPR_KEY:
+        description: >-
+          Read-only (read:packages) classic token, used only to resolve dependencies
+          such as the build-conventions plugin. Without it the build runs with no
+          package credentials.
+        required: false
+    outputs:
+      image:
+        description: Fully qualified image name, without tag or digest
+        value: ${{ jobs.publish.outputs.image }}
+      digest:
+        description: Registry digest (sha256:...) of the pushed image, the deployment identity
+        value: ${{ jobs.publish.outputs.digest }}
+
+# Publications queue rather than cancel: killing one mid-push leaves a partial push.
+# GitHub drops a queued run when a newer one arrives. Runs queue in the order their
+# calling jobs start, so a caller with jobs before this one serialises its own runs
+# too (see README) to keep `main` in push order.
+concurrency:
+  group: publish-${{ inputs.image-name }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  publish:
+    name: Build, scan and publish
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+      packages: write   # push the image; the registry login comes after the gate
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/${{ inputs.image-name }}
+      TAG: main-${{ github.sha }}
+    outputs:
+      image: ${{ steps.push.outputs.image }}
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      # The tags say `main`, and the image updater deploys what `main` names: a call
+      # from any other ref would put unmerged code there.
+      - name: Refuse to publish from anything but main
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error title=Not main::service-publish publishes pushes to main only, not $GITHUB_REF."
+            exit 1
+          fi
+
+      - name: Check out ${{ inputs.image-name }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false   # publication talks to the registry, never to git
+
+      - name: Set up JVM build
+        uses: cgf-platform/shared-workflows/.github/actions/setup-jvm@v4.0.1
+        with:
+          java-version: ${{ inputs.java-version }}
+
+      # One Gradle invocation, so `build` and `bootBuildImage` share a single task
+      # graph and the image is packaged from the output that was just tested.
+      # BP_OCI_SOURCE and BP_OCI_REVISION reach Paketo's image-labels buildpack, which
+      # writes the org.opencontainers.image.source and .revision labels. GHCR links the
+      # package to the calling repository from the source label, which is what lets
+      # that repository's GITHUB_TOKEN push to it. `--environment` (Spring Boot 4.1+)
+      # adds to the builder environment the build script sets (BP_JVM_*); it does not
+      # replace it. The step is given only the read-only GPR_* pair, not the push token,
+      # and --no-daemon leaves no Gradle daemon running after it (see the login step).
+      - name: Build, test and package image
+        run: >-
+          ./gradlew --no-daemon build bootBuildImage
+          --imageName "$IMAGE:$TAG"
+          --environment "BP_OCI_SOURCE=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          --environment "BP_OCI_REVISION=$GITHUB_SHA"
+          --build-cache
+        env:
+          USERNAME: ${{ secrets.GPR_USER }}
+          TOKEN: ${{ secrets.GPR_KEY }}
+
+      - name: Report tests and coverage
+        if: ${{ !cancelled() }}
+        uses: cgf-platform/shared-workflows/.github/actions/jvm-report@v4.0.1
+        with:
+          service-name: ${{ inputs.image-name }}
+          retention-days: "7"
+
+      - name: Record image facts
+        if: ${{ !cancelled() }}
+        uses: cgf-platform/shared-workflows/.github/actions/image-facts@v4.0.1
+        with:
+          image-ref: ${{ env.IMAGE }}:${{ env.TAG }}
+
+      # Assert, don't claim: a builder without the image-labels buildpack drops the
+      # labels silently, and the package would not be linked to its repository.
+      - name: Check the image names its repository and commit
+        run: |
+          set -euo pipefail
+          expected="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          source_label=$(docker image inspect "$IMAGE:$TAG" \
+                         --format '{{ index .Config.Labels "org.opencontainers.image.source" }}')
+          revision_label=$(docker image inspect "$IMAGE:$TAG" \
+                           --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')
+          if [ "$source_label" != "$expected" ] || [ "$revision_label" != "$GITHUB_SHA" ]; then
+            echo "::error title=Missing OCI labels::Expected source $expected and revision $GITHUB_SHA, got '$source_label' and '$revision_label'."
+            exit 1
+          fi
+
+      # The ID of the exact local image about to be scanned. The push step refuses to
+      # push if the tag names anything else by then.
+      - name: Record the image ID
+        id: image-id
+        run: |
+          set -euo pipefail
+          image_id=$(docker image inspect --format '{{.Id}}' "$IMAGE:$TAG")
+          echo "id=$image_id" >> "$GITHUB_OUTPUT"
+          echo "Scanning $IMAGE:$TAG, image $image_id"
+
+      # Scanned before the push, so a failing image is never published. The bytes
+      # scanned are the bytes the digest will address.
+      - name: Scan image for vulnerabilities
+        id: scan
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          image: ${{ env.IMAGE }}:${{ env.TAG }}
+          fail-build: false   # the gate step below decides, with a readable report
+          severity-cutoff: ${{ inputs.severity-cutoff }}
+          only-fixed: true
+          output-format: sarif
+
+      # Fail closed: the gate passes when it finds no report, so a scan that wrote
+      # nothing would let the image through. This stops the job first.
+      - name: Check the scan produced a report
+        uses: cgf-platform/shared-workflows/.github/actions/scan-report-check@v4.0.1
+        with:
+          sarif-file: ${{ steps.scan.outputs.sarif }}
+
+      # Informational supply-chain record of exactly the bytes about to be published.
+      # Never blocks: a syft hiccup must not fail an otherwise green publication.
+      - name: Generate SBOM
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ env.IMAGE }}:${{ env.TAG }}
+          format: spdx-json
+          artifact-name: sbom-${{ inputs.image-name }}.spdx.json
+          upload-artifact-retention: 7
+
+      - name: Gate on vulnerabilities
+        uses: cgf-platform/shared-workflows/.github/actions/vulnerability-gate@v4.0.1
+        with:
+          sarif-file: ${{ steps.scan.outputs.sarif }}
+          severity-cutoff: ${{ inputs.severity-cutoff }}
+          exceptions-file: ${{ inputs.vulnerability-exceptions-file }}
+
+      # The registry credential is written only after the gate. Defence in depth, not
+      # isolation: the GITHUB_TOKEN with packages: write is granted to the whole job, and
+      # a process an earlier step left running could read the credential once written.
+      # A separate push job would isolate it; that is a platform decision.
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Pushes only the image that was scanned: the tag must still name the image ID
+      # recorded before the scan. The digest is read back from the registry, not from
+      # the local engine: it is what deploys, so a push without one fails.
+      - name: Push main-<sha> and read its digest
+        id: push
+        env:
+          SCANNED_ID: ${{ steps.image-id.outputs.id }}
+        run: |
+          set -euo pipefail
+          current_id=$(docker image inspect --format '{{.Id}}' "$IMAGE:$TAG") || current_id=""
+          if [ -z "$SCANNED_ID" ] || [ "$current_id" != "$SCANNED_ID" ]; then
+            echo "::error title=Image changed after the scan::$IMAGE:$TAG is now '${current_id:-missing}', not the scanned image '${SCANNED_ID:-unrecorded}'. Refusing to push bytes that were not scanned."
+            exit 1
+          fi
+          docker push "$IMAGE:$TAG"
+          digest=$(docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{json .Manifest}}' \
+                   | jq -r '.digest // empty') || digest=""
+          case "$digest" in
+            sha256:*) ;;
+            *)
+              echo "::error title=No digest::Pushed $IMAGE:$TAG but the registry returned no sha256 digest for it. Refusing to output an image that cannot be deployed."
+              exit 1
+              ;;
+          esac
+          {
+            echo "image=$IMAGE"
+            echo "digest=$digest"
+          } >> "$GITHUB_OUTPUT"
+          echo "**Published** \`$IMAGE@$digest\` as \`$TAG\`" >> "$GITHUB_STEP_SUMMARY"
+
+      # The alias the image updater follows. Moved only after main-<sha> is pushed, and
+      # checked to resolve to that same digest: `main` names exactly what was scanned.
+      - name: Move the main alias
+        id: tag-main
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          docker tag "$IMAGE:$TAG" "$IMAGE:main"
+          docker push "$IMAGE:main"
+          moved=$(docker buildx imagetools inspect "$IMAGE:main" --format '{{json .Manifest}}' \
+                  | jq -r '.digest // empty') || moved=""
+          if [ "$moved" != "$DIGEST" ]; then
+            echo "::error title=main alias mismatch::$IMAGE:main resolves to '${moved:-nothing}', not the published $DIGEST."
+            exit 1
+          fi

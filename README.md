@@ -82,6 +82,135 @@ jobs:
 
 Exposes `digest` and `image` as outputs. Consume the digest; never a tag.
 
+### Publishing every push to `main`, without a version
+
+A product that deploys every merge to a development environment, and releases later
+by retagging a digest that already ran rather than by rebuilding, calls
+`service-publish` on `main` instead of `service-release`:
+
+```yaml
+name: Main
+
+on:
+  push:
+    branches: [ main ]
+
+jobs:
+  publish:
+    permissions:
+      contents: read
+      packages: write
+    uses: cgf-platform/shared-workflows/.github/workflows/service-publish.yml@v4.1.0
+    with:
+      image-name: order-service
+    secrets:
+      GPR_USER: ${{ secrets.GPR_USER }}
+      GPR_KEY: ${{ secrets.GPR_KEY }}
+```
+
+A Dockerfile app calls `docker-publish.yml` the same way, with no secrets, and may pass
+`image-check: scripts/verify-image.sh`. Both build the image once, scan it, and only
+then push it as `main-<sha>` and move the `main` alias. They expose `image` and
+`digest`; consume the digest. They refuse to run from any ref but `refs/heads/main`.
+`GPR_KEY` stays read-only here: it is the only credential the build step is given.
+Logging in to the registry only after the vulnerability gate is defence in depth, not
+isolation: the job's `GITHUB_TOKEN` (with `packages: write`) is granted to the whole job,
+and a process an earlier step leaves running can outlive that step and read the
+credential once it is written. `service-publish` runs Gradle with `--no-daemon` for that
+reason. Isolating the push in its own job is a platform decision, not made here.
+
+Both use the GitHub Actions cache (Gradle's, Buildx's `type=gha`). The cache is safe
+only while no workflow that runs with the default branch's cache scope
+(`pull_request_target`, `workflow_run`) executes untrusted code in the caller's repo.
+
+Publications of one image queue in the order their calling jobs start. A caller whose
+workflow runs other jobs before `publish` also sets `concurrency` on that workflow
+(`group: main-${{ github.ref }}`, `cancel-in-progress: false`); otherwise an older
+commit whose earlier jobs ran longer can publish last and move `main` backwards.
+
+### Guarding `main` on the free plan
+
+GitHub's free plan has no branch protection in private repositories. A product that works
+from forks, where only the CTO merges, adds `main-guard`, which checks after the fact:
+
+```yaml
+name: Main guard
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full SHA of the commit to check
+        required: true
+
+jobs:
+  guard:
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+      issues: write
+    uses: cgf-platform/shared-workflows/.github/workflows/main-guard.yml@v4.1.0
+    with:
+      sha: ${{ inputs.sha }}
+```
+
+On a push it checks every commit in `before...after`: each must come from a pull request
+merged into the branch, all of whose check runs completed without failing. The check
+runs judged are the pull request's own, on its head commit; a pull request with no check
+run (its path filters skipped every workflow) passes. A pull request merged while its
+checks were still running is not let through: the guard waits up to 20 minutes for them
+(the job's timeout is 30), then judges them, and flags the commit `PENDING_CHECKS` if one
+is still running. Each commit that fails gets one issue labelled `main-guard` (the label
+is created if missing; a commit with an open issue gets no second one), and the job
+fails. Check names and pull request titles appear in the issue as code, so they can
+neither format it nor mention anyone. After a force push every commit new to the branch
+is checked, with a warning; a `before` commit GitHub does not know fails the job; a push
+that deletes the branch checks nothing. A manual run checks the one commit given. It
+reads the API only; nothing from the caller's repository runs.
+
+### Keeping the registry within the free plan
+
+```yaml
+name: Registry cleanup
+
+on:
+  schedule:
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+
+jobs:
+  cleanup:
+    permissions:
+      packages: write
+      statuses: read
+    uses: cgf-platform/shared-workflows/.github/workflows/registry-cleanup.yml@v4.1.0
+    with:
+      package-name: order-service
+```
+
+`registry-cleanup` deletes the package versions last updated more than `max-age-days`
+(30) ago whose tags are all `main-*`, or that have none. It is a dry run unless
+`dry-run: false`: the run summary lists what would go and nothing is deleted. Switching
+to real deletion is a separate, later step, once a dry run's summary has been read and
+the Admin role below checked:
+
+```yaml
+    with:
+      package-name: order-service
+      dry-run: false
+```
+
+Deleting
+with the `GITHUB_TOKEN` also needs the calling repository to hold the **Admin** role on
+the package (package settings, *Manage Actions access*). GitHub documents that a
+repository whose workflow publishes a package is granted that role; with a reusable
+publish workflow, check on the package's settings that the calling repository holds it
+before the first `dry-run: false`. Without it the delete is refused and the job names the
+setting. GitHub documents deletion with the `GITHUB_TOKEN` as a public preview.
+
 ## Inputs
 
 **`service-validate`** — `service-name` (required), `java-version` (empty: read
@@ -101,6 +230,30 @@ blocks), `publish-latest` (`false`), `timeout-minutes` (`45`).
 
 **`docker-release`** — `image-name`, `version`, `build-args`, `context`, `platforms`.
 For Dockerfile apps such as the Next.js frontends.
+
+**`service-publish`** — `image-name` (required), `java-version` (empty, as above),
+`severity-cutoff` (`high`), `vulnerability-exceptions-file`
+(`.github/vulnerability-exceptions.json`), `timeout-minutes` (`45`). Secrets (optional,
+read-only): `GPR_USER`, `GPR_KEY`. Outputs `image`, `digest`. Needs the Spring Boot
+Gradle plugin 4.1 or later: the `org.opencontainers.image.source` and `.revision` labels
+reach Paketo's image-labels buildpack through `bootBuildImage --environment`
+(`BP_OCI_SOURCE`, `BP_OCI_REVISION`), and the job fails if the image lacks them.
+
+**`docker-publish`** — `image-name` (required), `context` (`.`), `image-check` (empty:
+path of an executable script in the app repo, run before the scan and the push with
+`IMAGE` set to the local image, which is also its first argument; the path must be
+relative and resolve inside the checkout, so an absolute path or a `..` or symlink
+escape fails the job before anything runs), `severity-cutoff`,
+`vulnerability-exceptions-file`, `timeout-minutes` (`30`). Outputs `image`, `digest`.
+No secrets.
+
+**`main-guard`** — `sha` (empty: every commit of the push; a full commit SHA on a manual
+run, and only that commit). No secrets. Callers grant `contents: read`,
+`pull-requests: read`, `checks: read`, `issues: write`.
+
+**`registry-cleanup`** — `package-name` (required), `max-age-days` (`30`), `dry-run`
+(`true`). No secrets. Callers grant `packages: write` and `statuses: read`; deleting also
+needs the Admin role on the package (see [Usage](#keeping-the-registry-within-the-free-plan)).
 
 **`library-validate`** / **`library-publish`** — for Gradle libraries and plugins
 published to GitHub Packages (`build-conventions`, `platform-starters`,
@@ -170,6 +323,31 @@ are only visible through code scanning -- so when the SARIF upload fails, a rele
 is blocked with no way to see why. The gate always writes the finding table to the
 run summary first.
 
+**Scan before push, and fail closed.** The publish workflows build into the runner's
+engine, record the image ID, scan, check that the scan left a readable SARIF report,
+gate, and only then log in to the registry and push the image whose ID was recorded;
+`main` moves last, and only to the digest just pushed. The report check exists because
+the gate alone passes when it finds no report. The late login is defence in depth (see
+[Usage](#publishing-every-push-to-main-without-a-version)).
+[`tests/test_publish_order.py`](tests/test_publish_order.py) parses the workflows and
+fails if a registry write it recognises (listed in the test) or the login moves above
+the gate, if the ID record, the scan, the report check and the gate leave that order,
+if any of those three carries an `if:`, or if a step from the scan to the `main` alias
+could fail without stopping the job.
+`docker-release` predates this rule and pushes without a scan; see the
+[changelog](CHANGELOG.md).
+
+**A cleanup deletes only what it can prove is disposable.** `registry-cleanup` deletes a
+version only when it is older than the cutoff, every tag it carries is `main-*` (or it
+has none), it is not the most recent image whose commit carries `dev/healthy`, and no
+kept image index references it. A tag it does not know (`v1.2.3`, `main`, `latest`)
+keeps the version, and so do tags GitHub did not report. Whenever anything would be
+deleted, every kept version's manifest is read, so a tagged child of a kept index is kept
+too. An image index it needs and cannot read, a commit GitHub does not know that could
+be the `dev/healthy` one, or a timestamp it cannot read stops the job before anything is
+deleted; indexes go before their manifests, so a run stopped half-way leaves orphans,
+never a broken tagged image.
+
 **Everything is pinned.** Third-party actions by commit SHA with a version
 comment; consumers pin this repo by immutable tag. There is deliberately no
 moving `v2` alias — a moving tag is `@master` with better manners.
@@ -183,16 +361,24 @@ moving `v2` alias — a moving tag is `@master` with better manners.
     jvm-report/               JUnit + JaCoCo -> run summary; uploads HTML reports
     image-facts/              size, platform, run-as user, JDK-vs-JRE, buildpacks
     vulnerability-gate/       renders Grype SARIF, then gates on severity
+    scan-report-check/        fails when the scan left no readable SARIF report (publish)
+    image-check/              runs an app's image check script, confined to its checkout
+    main-guard/               classifies pushed commits, opens a `main-guard` issue per bad one
+    registry-cleanup/         deletes old main-* package versions, keeps what may deploy
     validate-release-version/ strict semver check + "release must be new", env-only
   workflows/
     service-validate.yml      PR build, no write scope
     service-release.yml       build once, scan, SBOM, publish, GitHub Release
     service-promote.yml       write a released digest to the deploy ledger (staging or prod)
     docker-release.yml        the same release flow for Dockerfile apps
+    service-publish.yml       every push to main: build once, scan, push main-<sha> and main
+    docker-publish.yml        the same publication for Dockerfile apps
+    main-guard.yml            every push to main: flag commits without a green, merged PR
+    registry-cleanup.yml      scheduled: delete main-* images older than 30 days (dry run first)
     library-validate.yml      PR build for a Gradle library
     library-publish.yml       manual versioned publish of a Gradle library
     ci.yml                    this repo's own CI (not reusable)
-tests/                        behaviour tests for the helper scripts
+tests/                        behaviour tests for the helper scripts, and the publish order
 ```
 
 Composite actions are referenced as `cgf-platform/shared-workflows/.github/actions/<name>@<tag>`,
@@ -211,7 +397,10 @@ cd <service-repo> && SERVICE_NAME=order-service python3 path/to/summarize.py
 Every service runs code from here, so a mistake in a workflow is a fleet-wide
 incident. [`ci.yml`](.github/workflows/ci.yml) runs on every pull request:
 
-- `python3 -m unittest discover -s tests -v`, the behaviour tests for the helper scripts.
+- `python3 -m unittest discover -s tests -v`, the behaviour tests for the helper scripts
+  and the order of the publish steps. The order test parses the workflows with Ruby's
+  standard YAML library, which the runner image ships (Python's has none); without
+  `ruby` it fails rather than skips.
 - **actionlint** (which also runs shellcheck over every `run:` block), pinned by digest.
 - **zizmor**, a security audit of workflows and composite actions. Policy:
   [`.github/zizmor.yml`](.github/zizmor.yml). Inputs, secrets and the actor reach

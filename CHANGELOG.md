@@ -11,6 +11,86 @@ existing green build. **PATCH** — a fix restoring intended behaviour.
 
 ---
 
+## v4.1.0
+
+Two reusable workflows publish an image on every push to `main`, without a version:
+`service-publish` for Spring Boot services and `docker-publish` for Dockerfile apps.
+Each builds the image once, scans it, and only then pushes it as `main-<sha>` and moves
+the `main` alias; the registry digest is the output and the deployment identity.
+Neither cuts a version or a GitHub Release: they serve products that release later by
+retagging a digest that already ran, never by rebuilding. No existing workflow changes,
+so this is a MINOR.
+
+Two more stand in for what GitHub's free plan lacks on private repositories: `main-guard`
+flags the commits that reach `main` without a green, merged pull request, and
+`registry-cleanup` deletes old `main-*` images to keep the package storage in bounds.
+
+**New**
+- **`service-publish`**: `./gradlew --no-daemon build bootBuildImage` in one invocation,
+  image facts, scan, vulnerability gate, then push. Inputs `image-name` (required),
+  `java-version`, `severity-cutoff` (`high`), `vulnerability-exceptions-file`,
+  `timeout-minutes` (`45`). Optional secrets `GPR_USER` / `GPR_KEY`, read-only: they are
+  the only credential the build step is given. Callers grant `contents: read` and
+  `packages: write`. Needs the Spring Boot Gradle plugin 4.1 or later
+  (`bootBuildImage --environment`).
+- **`docker-publish`**: build with `load: true`, the app's own `image-check` script when
+  given, scan, gate, then push. Inputs `image-name` (required), `context` (`.`),
+  `image-check`, `severity-cutoff`, `vulnerability-exceptions-file`, `timeout-minutes`
+  (`30`). No secrets; callers grant `contents: read` and `packages: write`.
+- **Both** output `image` and `digest`, the digest read back from the registry after the
+  push (no digest fails the job); push only the image ID recorded before the scan (a
+  changed tag fails the job); keep the SBOM 7 days as a run artifact; label the image
+  with `org.opencontainers.image.source` and `.revision`, so the GHCR package is linked to
+  the calling repository and that repository's `GITHUB_TOKEN` can push to it; log in to
+  the registry only after the gate, as defence in depth (the token is granted to the
+  whole job); and refuse to run from any ref but `main`.
+- **`image-check`** composite action: runs the app's image check script only if its path
+  is relative and resolves inside the checkout (`..` and symlinks followed); an absolute
+  path or an escape fails the job before anything runs.
+- **`scan-report-check`** composite action: fails the job, naming the cause in the log
+  and the run summary, when the scan left no report, an empty one, or one that is not
+  SARIF (a JSON object whose `runs` each name their tool and list their results). Both
+  publish workflows run it between the scan and the gate, so they fail closed: the
+  vulnerability gate alone passes when it finds no report. The gate itself is unchanged.
+- **`tests/test_publish_order.py`** parses both workflows (Ruby's standard YAML library)
+  and pins: the image ID recorded before the scan; the report check after the scan and
+  before the gate and the push; the push after the gate; the `main` alias after the push;
+  the login after the gate; no `if:` on the scan, the check or the gate; no
+  `continue-on-error` from the scan to the alias; and no registry write it recognises
+  (listed in the test) other than the push and the alias. Each mistake it guards against
+  is itself tested on an edited copy of the workflow.
+- **`main-guard`**: on a push, classifies every commit in `before...after` (after a force
+  push, every commit new to the branch, with a warning; on a manual run, the commit given
+  as `sha`; a branch deletion, none) as `OK`, `NO_MERGED_PULL`, `FAILED_CHECKS` or
+  `PENDING_CHECKS`, writes the verdicts to the run summary, and opens one issue labelled
+  `main-guard` per flagged commit, never a second while one is open, then fails. The
+  check runs judged are the merged pull request's head's, awaited up to 20 minutes; none
+  at all passes, a completed one that is not success, neutral or skipped fails, one still
+  running at the deadline is flagged. A `before` GitHub does not know fails the job.
+  Input `sha`.
+  No secrets; callers grant `contents: read`, `pull-requests: read`, `checks: read`,
+  `issues: write`.
+- **`registry-cleanup`**: deletes the versions of `ghcr.io/<owner>/<package-name>` last
+  updated more than `max-age-days` (`30`) ago whose tags are all `main-*` or that have
+  none; never a version with any other tag (`v*`, `main`, `latest`), the most recent image
+  whose commit carries the `dev/healthy` commit status, or a manifest that a kept image
+  index references. A commit GitHub does not know, newer than that image (or with no
+  such image), fails the job before anything is deleted. `dry-run` is `true` by default. No secrets; callers grant
+  `packages: write` and `statuses: read`, and deleting needs the calling repository to
+  hold the Admin role on the package.
+- **`tests/test_main_guard.py`** and **`tests/test_registry_cleanup.py`**: the verdicts,
+  the push range, the issue and label handling, the selection and every kept case, the
+  dry run, and the settings that fail closed.
+
+**Known issue, not fixed here: `docker-release` publishes without a scan.** It builds
+and pushes in one step and has no vulnerability scan or gate at all, so a Dockerfile
+app's `v<version>` image reaches GHCR, and its GitHub Release is cut, whatever it
+contains. Fixing it means scanning before the push, which can fail a release that is
+green today: a MAJOR, to be scheduled with the frontends that call it. `docker-publish`
+already has the order that fix needs.
+
+---
+
 ## v4.0.1
 
 **Use this version, not v4.0.0.** The `v4.0.0` tag and GitHub Release were created

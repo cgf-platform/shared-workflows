@@ -1,0 +1,37 @@
+name: Registry cleanup
+description: >-
+  Deletes the versions of an organisation's GHCR container package that are older than
+  max-age-days and tagged only `main-*` (or untagged), never a version with any other
+  tag, the most recent image whose commit carries `dev/healthy`, or a manifest a kept
+  image index references. A dry run (the default) only lists them. Reading image
+  indexes needs a prior `docker login ghcr.io`.
+
+inputs:
+  package-name:
+    description: Container package name, ghcr.io/<owner>/<package-name>
+    required: true
+  max-age-days:
+    description: Versions last updated more than this many days ago may be deleted
+    required: false
+    default: "30"
+  dry-run:
+    description: "`true` lists what would be deleted and deletes nothing; `false` deletes"
+    required: false
+    default: "true"
+  github-token:
+    description: >-
+      The job's GITHUB_TOKEN with packages write and statuses read; deleting also needs
+      the calling repository to hold the Admin role on the package
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Clean up old images
+      shell: bash
+      env:
+        PACKAGE_NAME: ${{ inputs.package-name }}
+        MAX_AGE_DAYS: ${{ inputs.max-age-days }}
+        DRY_RUN: ${{ inputs.dry-run }}
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: python3 "$GITHUB_ACTION_PATH/cleanup.py"

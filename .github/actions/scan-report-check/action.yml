@@ -1,0 +1,19 @@
+name: Scan report check
+description: >-
+  Fails unless the vulnerability scan left a readable SARIF report. The gate passes
+  when it finds no report, so the publish workflows run this between the scan and
+  the gate to fail closed.
+
+inputs:
+  sarif-file:
+    description: Path to the SARIF report from the scan step; empty when it produced none
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Check the scan report
+      shell: bash
+      env:
+        SARIF_FILE: ${{ inputs.sarif-file }}
+      run: python3 "$GITHUB_ACTION_PATH/scan_report.py"

@@ -1,0 +1,23 @@
+name: Image check
+description: >-
+  Runs the app's own image check script against the locally built image, refusing any
+  path that is absolute or resolves outside the app's checkout. The script gets the
+  image reference as IMAGE and as its first argument; a non-zero exit fails the step.
+
+inputs:
+  script:
+    description: Path of the executable script, relative to the app repository's root
+    required: true
+  image-ref:
+    description: Local image reference to check
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Run the image check
+      shell: bash
+      env:
+        IMAGE_CHECK: ${{ inputs.script }}
+        IMAGE_REF: ${{ inputs.image-ref }}
+      run: python3 "$GITHUB_ACTION_PATH/image_check.py"
