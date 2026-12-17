@@ -111,7 +111,7 @@ jobs:
           persist-credentials: false   # publication talks to the registry, never to git
 
       - name: Set up JVM build
-        uses: cgf-platform/shared-workflows/.github/actions/setup-jvm@v4.0.1
+        uses: cgf-platform/shared-workflows/.github/actions/setup-jvm@v4.1.0
         with:
           java-version: ${{ inputs.java-version }}
 
@@ -137,14 +137,14 @@ jobs:
 
       - name: Report tests and coverage
         if: ${{ !cancelled() }}
-        uses: cgf-platform/shared-workflows/.github/actions/jvm-report@v4.0.1
+        uses: cgf-platform/shared-workflows/.github/actions/jvm-report@v4.1.0
         with:
           service-name: ${{ inputs.image-name }}
           retention-days: "7"
 
       - name: Record image facts
         if: ${{ !cancelled() }}
-        uses: cgf-platform/shared-workflows/.github/actions/image-facts@v4.0.1
+        uses: cgf-platform/shared-workflows/.github/actions/image-facts@v4.1.0
         with:
           image-ref: ${{ env.IMAGE }}:${{ env.TAG }}
 
@@ -188,7 +188,7 @@ jobs:
       # Fail closed: the gate passes when it finds no report, so a scan that wrote
       # nothing would let the image through. This stops the job first.
       - name: Check the scan produced a report
-        uses: cgf-platform/shared-workflows/.github/actions/scan-report-check@v4.0.1
+        uses: cgf-platform/shared-workflows/.github/actions/scan-report-check@v4.1.0
         with:
           sarif-file: ${{ steps.scan.outputs.sarif }}
 
@@ -205,7 +205,7 @@ jobs:
           upload-artifact-retention: 7
 
       - name: Gate on vulnerabilities
-        uses: cgf-platform/shared-workflows/.github/actions/vulnerability-gate@v4.0.1
+        uses: cgf-platform/shared-workflows/.github/actions/vulnerability-gate@v4.1.0
         with:
           sarif-file: ${{ steps.scan.outputs.sarif }}
           severity-cutoff: ${{ inputs.severity-cutoff }}
