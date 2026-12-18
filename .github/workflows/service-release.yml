@@ -222,7 +222,7 @@ jobs:
       - name: Upload scan results to code scanning
         if: ${{ inputs.enable-code-scanning && !cancelled() && steps.scan.outputs.sarif != '' }}
         continue-on-error: true   # a code-scanning outage must never fail a release
-        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
         with:
           sarif_file: ${{ steps.scan.outputs.sarif }}
           category: grype-image
