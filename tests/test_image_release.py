@@ -13,10 +13,12 @@ workflow and by running its scripts with `gh`, `docker` and `cosign` faked, is:
   caller anywhere, third-party actions pinned by commit like the publish workflows;
 - the order: verification, the rescan and the gate come before the tag copy, which comes before
   the GitHub Release, and `release` cannot run unless `check` passed;
-- an existing tag, in git or in the registry, is refused and never moved;
+- an existing tag, in git or in the registry, is refused and never moved: asked in `check`,
+  and asked again in `release`, right before the copy, for a tag created in between;
 - the digest that was verified, scanned and gated is the only one that is tagged, and it is
   tagged by a registry-side copy: nothing is built;
-- the policy is bound to the calling repository, which is not an input.
+- the policy is bound to the calling repository, which is not an input, and the vulnerability
+  exceptions are those of the released commit, read through the API.
 No linter checks these: swap two steps or drop the `needs:` and actionlint and zizmor stay
 green while an image that was never gated is released.
 
@@ -28,6 +30,7 @@ Run from the repo root:  python3 -m unittest discover -s tests -v
 
 from __future__ import annotations
 
+import base64
 import importlib.util
 import json
 import os
@@ -116,13 +119,17 @@ class ShapeTest(unittest.TestCase):
     def test_the_inputs_and_outputs(self) -> None:
         inputs = call_inputs()["inputs"]
 
-        self.assertEqual({"image-name", "version", "commit", "publish-workflow"}, set(inputs))
+        self.assertEqual(
+            {"image-name", "version", "commit", "publish-workflow", "exceptions-file"}, set(inputs)
+        )
         for name, spec in inputs.items():
             self.assertEqual("string", spec["type"], name)
         for required in ("image-name", "version", "publish-workflow"):
             self.assertIs(True, inputs[required]["required"], required)
         self.assertIs(False, inputs["commit"]["required"])
         self.assertEqual("", inputs["commit"]["default"])
+        self.assertIs(False, inputs["exceptions-file"]["required"])
+        self.assertEqual(".github/vulnerability-exceptions.json", inputs["exceptions-file"]["default"])
         outputs = call_inputs()["outputs"]
         self.assertEqual({"digest", "tag"}, set(outputs))
         self.assertEqual("${{ jobs.release.outputs.digest }}", outputs["digest"]["value"])
@@ -316,6 +323,35 @@ class OrderTest(unittest.TestCase):
             r"^cgf-platform/shared-workflows/\.github/actions/vulnerability-gate@v\d+\.\d+\.\d+$",
         )
 
+    def test_the_tag_is_checked_again_right_before_the_copy(self) -> None:
+        # A tag created after `check` ran (by a person, or a run that is not this workflow's)
+        # must stop the copy: the registry would move it silently.
+        recheck = position(RELEASE, "tag-free")
+        copy = position(RELEASE, "tag-image")
+        login = next(i for i, s in enumerate(steps(RELEASE)) if uses(s).startswith("docker/login-action@"))
+
+        self.assertEqual(copy - 1, recheck, "nothing may come between the re-check and the copy")
+        self.assertLess(login, recheck, "the registry is read with the login of this job")
+        self.assertNotIn("if", step(RELEASE, "tag-free"))
+        self.assertNotIn("continue-on-error", step(RELEASE, "tag-free"))
+        self.assertFalse(writes_to_registry(step(RELEASE, "tag-free")))
+
+    def test_the_recheck_is_the_check_and_says_the_same(self) -> None:
+        # Two copies of one script drift; one test keeps them one.
+        self.assertEqual(step(CHECK, "tag-free")["run"], step(RELEASE, "tag-free")["run"])
+        self.assertEqual(step(CHECK, "tag-free")["name"], step(RELEASE, "tag-free")["name"])
+        self.assertEqual("${{ github.token }}", step(RELEASE, "tag-free")["env"]["GH_TOKEN"])
+        self.assertEqual("${{ needs.check.outputs.image }}", job(RELEASE)["env"]["IMAGE"])
+        self.assertEqual("${{ needs.check.outputs.tag }}", job(RELEASE)["env"]["TAG"])
+
+    def test_the_exceptions_are_read_at_the_released_commit_not_at_the_head_of_main(self) -> None:
+        env = step(CHECK, "exceptions")["env"]
+
+        self.assertEqual("${{ steps.commit.outputs.commit }}", env["COMMIT"])
+        self.assertEqual("${{ inputs.exceptions-file }}", env["EXCEPTIONS_FILE"])
+        self.assertNotIn("GITHUB_SHA", step(CHECK, "exceptions")["run"])
+        self.assertLess(position(CHECK, "commit"), position(CHECK, "exceptions"))
+
     def test_the_release_downloads_the_sbom_before_it_writes_anything(self) -> None:
         names = [uses(s) for s in steps(RELEASE)]
         download = next(i for i, name in enumerate(names) if name.startswith("actions/download-artifact@"))
@@ -484,9 +520,12 @@ class ScriptTest(unittest.TestCase):
 
     # -- an existing tag is refused -------------------------------------------------------------
 
-    def tag_free(self, gh: str, docker: str):
+    # The same script runs in `check` and again in `release`, right before the copy.
+    TAG_FREE_JOBS = (CHECK, RELEASE)
+
+    def tag_free(self, gh: str, docker: str, job_id: str = CHECK):
         return self.run_step(
-            CHECK, "tag-free", {"gh": gh, "docker": docker}, {"IMAGE": IMAGE, "TAG": TAG}
+            job_id, "tag-free", {"gh": gh, "docker": docker}, {"IMAGE": IMAGE, "TAG": TAG}
         )
 
     NO_TAG_IN_GIT = "echo ''"
@@ -494,32 +533,40 @@ class ScriptTest(unittest.TestCase):
     NOT_FOUND = f'echo "ERROR: {IMAGE}:{TAG}: not found" >&2\nexit 1'
 
     def test_a_version_that_is_new_in_git_and_in_the_registry_goes_on(self) -> None:
-        done, calls, _ = self.tag_free(self.NO_TAG_IN_GIT, self.NOT_FOUND)
+        for job_id in self.TAG_FREE_JOBS:
+            with self.subTest(job_id):
+                done, calls, _ = self.tag_free(self.NO_TAG_IN_GIT, self.NOT_FOUND, job_id)
 
-        self.assertEqual(0, done.returncode, done.stdout + done.stderr)
-        self.assertEqual([f"api repos/{REPOSITORY}/git/matching-refs/tags/{TAG} --jq .[].ref"], calls["gh"])
-        self.assertEqual([f"buildx imagetools inspect {IMAGE}:{TAG}"], calls["docker"])
+                self.assertEqual(0, done.returncode, done.stdout + done.stderr)
+                self.assertEqual(
+                    [f"api repos/{REPOSITORY}/git/matching-refs/tags/{TAG} --jq .[].ref"], calls["gh"]
+                )
+                self.assertEqual([f"buildx imagetools inspect {IMAGE}:{TAG}"], calls["docker"])
 
     def test_existing_tag_is_refused(self) -> None:
-        # The tag in git, and the tag in the registry, each refuse on their own.
-        done, calls, _ = self.tag_free(self.TAG_IN_GIT, self.NOT_FOUND)
+        # The tag in git, and the tag in the registry, each refuse on their own, in both jobs.
+        for job_id in self.TAG_FREE_JOBS:
+            with self.subTest(job_id, where="git"):
+                done, calls, _ = self.tag_free(self.TAG_IN_GIT, self.NOT_FOUND, job_id)
 
-        self.assertEqual(1, done.returncode)
-        self.assertRegex(done.stdout, r"::error title=Tag exists::refs/tags/" + TAG)
-        self.assertEqual([], calls["docker"], "the registry is not asked once git has refused")
+                self.assertEqual(1, done.returncode)
+                self.assertRegex(done.stdout, r"::error title=Tag exists::refs/tags/" + TAG)
+                self.assertEqual([], calls["docker"], "the registry is not asked once git has refused")
 
-        done, _, _ = self.tag_free(self.NO_TAG_IN_GIT, "exit 0")
+            with self.subTest(job_id, where="registry"):
+                done, _, _ = self.tag_free(self.NO_TAG_IN_GIT, "exit 0", job_id)
 
-        self.assertEqual(1, done.returncode)
-        self.assertRegex(done.stdout, r"::error title=Tag exists::" + re.escape(f"{IMAGE}:{TAG}"))
+                self.assertEqual(1, done.returncode)
+                self.assertRegex(done.stdout, r"::error title=Tag exists::" + re.escape(f"{IMAGE}:{TAG}"))
 
     def test_a_tag_that_only_starts_like_the_version_does_not_refuse_it(self) -> None:
         # matching-refs matches by prefix: v1.2.30 and v1.2.3-rc.1 are not v1.2.3.
         gh = f"printf 'refs/tags/{TAG}0\\nrefs/tags/{TAG}-rc.1\\nrefs/tags/x{TAG}\\n'"
+        for job_id in self.TAG_FREE_JOBS:
+            with self.subTest(job_id):
+                done, _, _ = self.tag_free(gh, self.NOT_FOUND, job_id)
 
-        done, _, _ = self.tag_free(gh, self.NOT_FOUND)
-
-        self.assertEqual(0, done.returncode, done.stdout + done.stderr)
+                self.assertEqual(0, done.returncode, done.stdout + done.stderr)
 
     def test_what_cannot_be_asked_is_not_read_as_a_tag_that_does_not_exist(self) -> None:
         cases = {
@@ -534,57 +581,122 @@ class ScriptTest(unittest.TestCase):
                 self.NO_TAG_IN_GIT, 'echo "ERROR: lookup ghcr.io: not found in dns cache, retry later" >&2\nexit 1'
             ),
         }
-        for case, (gh, docker) in cases.items():
-            with self.subTest(case):
-                done, _, _ = self.tag_free(gh, docker)
+        for job_id in self.TAG_FREE_JOBS:
+            for case, (gh, docker) in cases.items():
+                with self.subTest(job_id, case=case):
+                    done, _, _ = self.tag_free(gh, docker, job_id)
 
-                self.assertNotEqual(0, done.returncode)
+                    self.assertNotEqual(0, done.returncode)
 
     # -- the exceptions file of the caller ------------------------------------------------------
 
-    def exceptions(self, gh: str):
-        return self.run_step(CHECK, "exceptions", {"gh": gh})
+    RELEASED = "2" * 40  # the released commit, which is not the commit that called the release
+    EXCEPTIONS = [{"id": f"CVE-2026-{n:04d}", "owner": "porteur", "reason": "no fix upstream", "expires": "2027-03-01"} for n in range(5)]
 
-    def test_the_exceptions_file_is_read_through_the_api_at_the_commit_that_called_the_release(self) -> None:
-        gh = (
-            'case "$*" in\n'
-            "  *--jq*) echo vulnerability-exceptions.json ;;\n"
-            f"  *) echo '[{{\"id\": \"CVE-1\"}}]' ;;\n"
-            "esac"
+    def exceptions(self, gh: str, response: str | None = None, path: str = ".github/vulnerability-exceptions.json"):
+        files = {"response.json": response} if response is not None else None
+        return self.run_step(
+            CHECK, "exceptions", {"gh": gh},
+            {"COMMIT": self.RELEASED, "EXCEPTIONS_FILE": path},
+            files=files,
         )
 
-        done, calls, tmp = self.exceptions(gh)
+    @staticmethod
+    def contents_response(text: str, **fields: str) -> str:
+        """What the contents API returns for a file: base64 wrapped in lines, as GitHub wraps it."""
+        document = {
+            "type": "file", "encoding": "base64",
+            "content": base64.encodebytes(text.encode()).decode(), **fields,
+        }
+        return json.dumps(document)
+
+    SERVE_RESPONSE = 'cat "$RUNNER_TEMP/response.json"'
+    NOT_FOUND_ON_GITHUB = 'echo \'{"message":"Not Found"}\'\necho "gh: Not Found (HTTP 404)" >&2\nexit 1'
+
+    def test_the_exceptions_file_is_read_through_the_api_at_the_released_commit(self) -> None:
+        text = json.dumps(self.EXCEPTIONS, indent=2) + "\n"
+
+        done, calls, tmp = self.exceptions(self.SERVE_RESPONSE, self.contents_response(text))
 
         self.assertEqual(0, done.returncode, done.stdout + done.stderr)
         self.assertEqual(
-            [
-                f"api repos/{REPOSITORY}/contents/.github?ref={SHA} --jq .[] | select(.type == \"file\") | .name",
-                f"api -H Accept: application/vnd.github.raw+json repos/{REPOSITORY}/contents/.github/vulnerability-exceptions.json?ref={SHA}",
-            ],
+            [f"api repos/{REPOSITORY}/contents/.github/vulnerability-exceptions.json?ref={self.RELEASED}"],
             calls["gh"],
         )
+        self.assertNotIn(SHA, " ".join(calls["gh"]), "the commit that called the release is not the ref")
         written = self.outputs(tmp)["file"]
         self.assertEqual(str(tmp / "vulnerability-exceptions.json"), written)
-        self.assertEqual('[{"id": "CVE-1"}]', Path(written).read_text().strip())
+        self.assertEqual(text, Path(written).read_text(), "decoded, line breaks of the base64 included")
 
-    def test_no_exceptions_file_means_no_exceptions_and_the_gate_gets_an_empty_path(self) -> None:
-        for listing in ("README.md\nCODEOWNERS", "", "vulnerability-exceptions.json.bak\nx-vulnerability-exceptions.json"):
-            with self.subTest(listing):
-                done, calls, tmp = self.exceptions(f"printf '%s\\n' '{listing}'")
+    def test_the_path_is_the_input_and_no_other_file_is_read(self) -> None:
+        text = "[]\n"
 
-                self.assertEqual(0, done.returncode, done.stdout + done.stderr)
-                self.assertEqual({"file": ""}, self.outputs(tmp))
-                self.assertEqual(1, len(calls["gh"]))
+        done, calls, tmp = self.exceptions(
+            self.SERVE_RESPONSE, self.contents_response(text), path="config/security/exceptions-2026.json"
+        )
 
-    def test_an_exceptions_file_that_cannot_be_listed_or_read_fails_the_step(self) -> None:
-        for case, gh in {
-            "the listing fails": "exit 1",
-            "the file cannot be read": 'case "$*" in *--jq*) echo vulnerability-exceptions.json ;; *) exit 1 ;; esac',
-        }.items():
+        self.assertEqual(0, done.returncode, done.stdout + done.stderr)
+        self.assertEqual(
+            [f"api repos/{REPOSITORY}/contents/config/security/exceptions-2026.json?ref={self.RELEASED}"],
+            calls["gh"],
+        )
+        self.assertEqual(text, Path(self.outputs(tmp)["file"]).read_text())
+
+    def test_a_missing_exceptions_file_means_no_exceptions_and_the_gate_gets_an_empty_path(self) -> None:
+        done, calls, tmp = self.exceptions(self.NOT_FOUND_ON_GITHUB)
+
+        self.assertEqual(0, done.returncode, done.stdout + done.stderr)
+        self.assertEqual({"file": ""}, self.outputs(tmp))
+        self.assertEqual(1, len(calls["gh"]))
+        self.assertFalse((tmp / "vulnerability-exceptions.json").exists())
+
+    def test_any_other_api_error_fails_the_step_and_never_means_no_exceptions(self) -> None:
+        cases = {
+            "server error": 'echo "gh: Server Error (HTTP 500)" >&2',
+            "bad gateway": 'echo "gh: Bad Gateway (HTTP 502)" >&2',
+            "rate limited": 'echo "gh: API rate limit exceeded (HTTP 403)" >&2',
+            "bad credentials": 'echo "gh: Bad credentials (HTTP 401)" >&2',
+            "the API is unreachable": 'echo "error connecting to api.github.com" >&2',
+            "a 404 that is only a word of the message": 'echo "gh: could not resolve 404.example.com (HTTP 502)" >&2',
+            "no message at all": "true",
+        }
+        for case, stderr in cases.items():
             with self.subTest(case):
-                done, _, _ = self.exceptions(gh)
+                done, _, tmp = self.exceptions(f"{stderr}\nexit 1")
 
-                self.assertNotEqual(0, done.returncode)
+                self.assertEqual(1, done.returncode)
+                self.assertRegex(done.stdout, r"::error title=Exceptions unreadable::")
+                self.assertEqual({}, self.outputs(tmp), "no output: the gate does not run on a guess")
+
+    def test_what_is_not_a_file_of_base64_fails_the_step(self) -> None:
+        cases = {
+            "a directory (a list)": json.dumps([{"type": "file", "name": "a.json"}]),
+            "a submodule": json.dumps({"type": "submodule"}),
+            "a symlink": json.dumps({"type": "symlink", "target": "x"}),
+            "another encoding": json.dumps({"type": "file", "encoding": "none", "content": ""}),
+            "not JSON": "<html>login</html>",
+            "content that is not base64": json.dumps({"type": "file", "encoding": "base64", "content": "!!not base64!!"}),
+        }
+        for case, response in cases.items():
+            with self.subTest(case):
+                done, _, tmp = self.exceptions(self.SERVE_RESPONSE, response)
+
+                self.assertEqual(1, done.returncode, done.stdout + done.stderr)
+                self.assertEqual({}, self.outputs(tmp))
+
+    def test_a_path_that_could_leave_the_file_or_change_the_request_is_refused_before_any_call(self) -> None:
+        paths = [
+            "", "/etc/passwd", "../x.json", "a/../b.json", "a/./b.json", "./a.json", "a//b.json", "a/",
+            "a.json?ref=main", "a.json#x", "a b.json", "a\nb.json", "$(id).json", "a;b.json", "a%2e%2e/b.json",
+        ]
+        for path in paths:
+            with self.subTest(repr(path)):
+                done, calls, tmp = self.exceptions(self.SERVE_RESPONSE, "{}", path=path)
+
+                self.assertEqual(1, done.returncode, done.stdout + done.stderr)
+                self.assertRegex(done.stdout, r"::error title=Bad exceptions path::")
+                self.assertEqual([], calls["gh"])
+                self.assertEqual({}, self.outputs(tmp))
 
     # -- the tag copy ---------------------------------------------------------------------------
 

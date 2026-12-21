@@ -21,10 +21,11 @@ name: image-release
 # checks out or runs the caller's code; the one thing read from the caller's repository is
 # its exceptions file, through the API.
 #
-# The vulnerability exceptions are read from .github/vulnerability-exceptions.json at the
-# commit that called the release, which this workflow requires to be on main: the policy in
-# force today, not the one of the commit being released, which may predate a later finding.
-# A caller that gives publish another path has no exceptions here.
+# The vulnerability exceptions are those of the commit being released: the file named by the
+# exceptions-file input (default .github/vulnerability-exceptions.json, as in publish), read
+# at that commit through the contents API, with no checkout. A missing file means no
+# exceptions; any other API error fails the job. A caller that gives publish another path
+# passes the same path here.
 #
 # A release is refused when the run is not on main, when the version is not X.Y.Z or has a
 # GitHub Release, when the commit is not healthy, when main-<sha> is not in the registry (the
@@ -32,8 +33,11 @@ name: image-release
 # exists, when the signature or the attestation does not verify, and when the rescan finds a
 # fixable finding at the cutoff that no exception covers.
 #
-# If `release` fails after the tag copy, "Re-run failed jobs" finishes it: the copy is of the
-# same digest, so it moves nothing. "Re-run all jobs" is refused by `check`: the tag exists.
+# The tag is checked twice: in `check`, and again in `release` right before the copy, so a
+# tag created in between (by hand, or by a run that is not this workflow) is refused and not
+# moved. A re-run, of the failed jobs or of all, once the tag exists is refused for the same
+# reason: if `release` fails after the tag copy, the tag names the verified digest, and the
+# GitHub Release is then created by hand (see the README).
 #
 # Callers must grant exactly:
 #   permissions:
@@ -70,6 +74,14 @@ on:
           The signature is verified against that workflow.
         required: true
         type: string
+      exceptions-file:
+        description: >-
+          Path, in the calling repository, to a JSON list of time-boxed vulnerability
+          exceptions {id, owner, reason, expires: YYYY-MM-DD}, read at the released commit.
+          Absent file = no exceptions. Use the path given to the publish workflow.
+        required: false
+        type: string
+        default: .github/vulnerability-exceptions.json
     outputs:
       digest:
         description: Registry digest (sha256:...) that was released, the deployment identity
@@ -214,23 +226,41 @@ jobs:
           publish-workflow: ${{ inputs.publish-workflow }}
           sbom-output: ${{ runner.temp }}/sbom.spdx.json
 
-      # Through the API, at the commit that called the release: no checkout, so no file of
-      # the caller's repository but this one is ever on the runner. An absent file means no
-      # exceptions (the gate's rule); a listing or a read that fails stops the job.
+      # The exceptions of the commit that is released, through the contents API at that commit:
+      # no checkout, so no file of the caller's repository but this one is ever on the runner.
+      # A 404 is an absent file, which means no exceptions (the gate's rule); every other
+      # answer that is not a base64 file stops the job, since reading "no exceptions" from an
+      # outage would fail a release that has some, and reading them from the wrong ref would
+      # accept findings that are not excepted.
       - name: Read the vulnerability exceptions
         id: exceptions
         env:
           GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ steps.commit.outputs.commit }}
+          EXCEPTIONS_FILE: ${{ inputs.exceptions-file }}
         run: |
           set -euo pipefail
+          pattern='^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$'
+          if [[ ! "$EXCEPTIONS_FILE" =~ $pattern || "/$EXCEPTIONS_FILE/" == *"/./"* || "/$EXCEPTIONS_FILE/" == *"/../"* ]]; then
+            echo "::error title=Bad exceptions path::exceptions-file '$EXCEPTIONS_FILE' is not a path inside the repository: letters, digits, '.', '_' and '-', joined by '/', with no '.' or '..' segment."
+            exit 1
+          fi
+          body=$(mktemp)
+          errors=$(mktemp)
+          trap 'rm -f "$body" "$errors"' EXIT
           file="$RUNNER_TEMP/vulnerability-exceptions.json"
-          names=$(gh api "repos/$GITHUB_REPOSITORY/contents/.github?ref=$GITHUB_SHA" --jq '.[] | select(.type == "file") | .name')
-          if printf '%s\n' "$names" | grep -qFx "vulnerability-exceptions.json"; then
-            gh api -H "Accept: application/vnd.github.raw+json" \
-              "repos/$GITHUB_REPOSITORY/contents/.github/vulnerability-exceptions.json?ref=$GITHUB_SHA" > "$file"
+          if gh api "repos/$GITHUB_REPOSITORY/contents/$EXCEPTIONS_FILE?ref=$COMMIT" > "$body" 2> "$errors"; then
+            if ! jq -e '.type == "file" and .encoding == "base64"' "$body" > /dev/null 2>&1; then
+              echo "::error title=Exceptions unreadable::$EXCEPTIONS_FILE at commit $COMMIT is not a regular file."
+              exit 1
+            fi
+            jq -r '.content' "$body" | tr -d '\n' | base64 -d > "$file"
             echo "file=$file" >> "$GITHUB_OUTPUT"
-          else
+          elif grep -qF '(HTTP 404)' "$errors"; then
             echo "file=" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error title=Exceptions unreadable::Cannot read $EXCEPTIONS_FILE at commit $COMMIT: $(cat "$errors")"
+            exit 1
           fi
 
       # Today's vulnerability database against the digest that will be tagged. The same scan
@@ -299,11 +329,36 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # The check of `check`, again, on the tag as it is now: the version was free when `check`
+      # ran, and the copy below would move a tag that has appeared since. Kept the very same
+      # script (a test pins that), and kept right before the copy.
+      - name: Refuse a version that already exists
+        id: tag-free
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" --jq '.[].ref')
+          if printf '%s\n' "$refs" | grep -qFx "refs/tags/$TAG"; then
+            echo "::error title=Tag exists::refs/tags/$TAG already exists in $GITHUB_REPOSITORY. A tag is never moved: release the next version."
+            exit 1
+          fi
+          registry_errors=$(mktemp)
+          trap 'rm -f "$registry_errors"' EXIT
+          if docker buildx imagetools inspect "$IMAGE:$TAG" > /dev/null 2> "$registry_errors"; then
+            echo "::error title=Tag exists::$IMAGE:$TAG already exists in the registry. A tag is never moved: release the next version."
+            exit 1
+          fi
+          if ! grep -qE ': not found$' "$registry_errors"; then
+            echo "::error title=Registry unreadable::Cannot tell whether $IMAGE:$TAG exists: $(cat "$registry_errors")"
+            exit 1
+          fi
+
       # A copy made in the registry, of the digest that was verified, scanned and gated:
       # nothing is built, pulled or pushed from this runner. `--prefer-index=false` copies a
       # single image manifest as it is; buildx's default wraps it in a new index, which is
       # another digest than the one that was signed. The tag is read back and must name the
-      # digest. The check job found the tag free, and releases of a repository do not overlap.
+      # digest. The tag was found free just above, and releases of a repository do not overlap.
       - name: Tag the digest
         id: tag-image
         run: |

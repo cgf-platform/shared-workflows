@@ -324,25 +324,29 @@ The `check` job, which writes nothing, finds the commit (the newest of the last 
 `main` whose latest `dev/healthy` status is `success`, or the full SHA given, which must be
 one of them and healthy), reads the digest of `ghcr.io/<owner>/<image-name>:main-<sha>`, and
 refuses the version if `refs/tags/vX.Y.Z` or the registry tag `vX.Y.Z` exists or the version
-has a GitHub Release: a tag is never moved. It then verifies the digest's signature and SBOM
+has a GitHub Release: a tag is never moved, and the `release` job asks again right before the
+copy, for a tag created since. It then verifies the digest's signature and SBOM
 attestation against the exact identity of the platform publish workflow for the calling
 repository (the `verify-signature` action; the repository is never an input), scans the
 digest again against today's vulnerability database, and gates (`high`, fixable findings only,
-exceptions from `.github/vulnerability-exceptions.json` at the head of `main`, read through the
-API without a checkout). Only then does the `release` job, which alone holds the write scopes,
+exceptions from the file `exceptions-file` names, read at the released commit through the API,
+without a checkout: a missing file means no exceptions, any other API error fails the job). Only then does the `release` job, which alone holds the write scopes,
 copy the tag registry-side (`docker buildx imagetools create`, so the tag names the very digest
 that was signed, scanned and gated, which is read back and compared) and create the GitHub
 Release `vX.Y.Z` at the chosen commit with the verified SBOM attached. Nothing is built.
 
 Inputs: `image-name` (required, a package name as in `registry-cleanup`), `version` (required,
 `1.2.3`, no leading `v`), `commit` (empty: the newest healthy commit), `publish-workflow`
-(required, `service-publish` or `docker-publish`). Outputs `digest` (the released
+(required, `service-publish` or `docker-publish`), `exceptions-file`
+(`.github/vulnerability-exceptions.json`; the path given to the publish workflow). Outputs `digest` (the released
 `sha256:...`, the deployment identity) and `tag`. No secrets. Callers grant `contents: write`,
 `packages: write` and `statuses: read`, and nothing more; the workflow's own permissions are
 empty and `check` takes the read scopes only. Releases of one repository run one at a time,
-and none is cancelled. If the `release` job fails after the tag copy, "Re-run failed jobs"
-finishes it (the copy is of the same digest); "Re-run all jobs" is refused, because the tag
-exists.
+and none is cancelled. A run that fails before the tag copy can be re-run. If the `release`
+job fails after the copy, the registry tag names the verified digest and a re-run is refused,
+because the tag exists: create the GitHub Release `vX.Y.Z` by hand at the released commit
+(the run's log names it), with the SBOM of that run's `sbom-release-*` artifact, or release
+the next version.
 
 ## Inputs
 
@@ -406,7 +410,8 @@ run, and only that commit). No secrets. Callers grant `contents: read`,
 needs the Admin role on the package (see [Usage](#keeping-the-registry-within-the-free-plan)).
 
 **`image-release`** — `image-name`, `version`, `commit` (empty), `publish-workflow`
-(`service-publish` or `docker-publish`). Outputs `digest`, `tag`. No secrets, never
+(`service-publish` or `docker-publish`), `exceptions-file`
+(`.github/vulnerability-exceptions.json`). Outputs `digest`, `tag`. No secrets, never
 `secrets: inherit`. Callers grant `contents: write`, `packages: write`, `statuses: read`; the
 workflow refuses any run that is not on `main`, a pull request's included (see
 [Usage](#releasing-an-image-that-ran-healthy)).
