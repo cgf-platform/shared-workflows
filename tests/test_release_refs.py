@@ -25,6 +25,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from yaml_helpers import REPO_ROOT, read
 
@@ -60,6 +61,23 @@ def write_release_tree(root: Path, version: str) -> None:
         (workflows / source.name).write_text(
             ANY_INTERNAL_REF.sub(rf"\1@{version}", text), encoding="utf-8"
         )
+
+
+def release_environment(root: Path) -> dict[str, str]:
+    """The environment of the git and release commands of a test, for the repository at `root`.
+
+    The caller's own `GIT_*` variables are dropped, whichever they are: a suite run from a git
+    hook or under `git rebase --exec` inherits GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE, and
+    git would then commit and tag in the real repository instead of the throwaway one.
+    """
+    return {
+        **{name: value for name, value in os.environ.items() if not name.startswith("GIT_")},
+        **RELEASE_COMMIT_AUTHOR,
+        # Nothing of the developer's git configuration (signing, hooks) reaches the run.
+        "HOME": str(root),
+        "XDG_CONFIG_HOME": str(root / ".config"),
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
 
 
 def workflow_files(root: Path) -> list[Path]:
@@ -159,26 +177,68 @@ class ReleaseRefsTest(unittest.TestCase):
         reported = [line for line in result.stderr.splitlines() if ANY_INTERNAL_REF.search(line)]
         self.assertEqual(1, len(reported), result.stderr)
 
-    def test_release_script_rewrites_workflow_refs(self) -> None:
-        env = {
-            **os.environ,
-            **RELEASE_COMMIT_AUTHOR,
-            # Nothing of the developer's git configuration (signing, hooks) reaches the run.
-            "HOME": str(self.root),
-            "XDG_CONFIG_HOME": str(self.root / ".config"),
-            "GIT_CONFIG_NOSYSTEM": "1",
-        }
+    def release_in_a_fresh_repository(self) -> tuple[subprocess.CompletedProcess, dict[str, str]]:
+        """Cut VERSION in a throwaway git repository holding the stale tree; return the run and its env."""
+        env = release_environment(self.root)
         write_release_tree(self.root, STALE_VERSION)
         git(self.root, env, "init", "--quiet")
         git(self.root, env, "add", "--all")
         git(self.root, env, "commit", "--quiet", "--message", "fixture")
+        return run_release(self.root, VERSION, env=env), env
 
-        result = run_release(self.root, VERSION, env=env)
+    def test_release_script_rewrites_workflow_refs(self) -> None:
+        result, env = self.release_in_a_fresh_repository()
 
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertEqual({VERSION}, internal_ref_versions(self.root))
         self.assertEqual(VERSION, git(self.root, env, "tag", "--list", VERSION))
         self.assertEqual("", git(self.root, env, "status", "--porcelain"))
+
+    def test_the_child_environment_holds_no_git_variable_of_the_caller(self) -> None:
+        # A suite run from a git hook or `git rebase --exec` inherits GIT_DIR, GIT_WORK_TREE and
+        # GIT_INDEX_FILE, which point every git command at the real repository.
+        inherited = {
+            "GIT_DIR": "/somewhere/.git",
+            "GIT_WORK_TREE": "/somewhere",
+            "GIT_INDEX_FILE": "/somewhere/.git/index",
+            "GIT_OBJECT_DIRECTORY": "/somewhere/.git/objects",
+            "GIT_AUTHOR_NAME": "Someone Else",
+            "GIT_COMMITTER_DATE": "2000-01-01T00:00:00Z",
+            "GIT_SSH_COMMAND": "ssh -v",
+            "GIT_ANYTHING_FUTURE": "1",
+        }
+        with mock.patch.dict(os.environ, inherited):
+            env = release_environment(self.root)
+
+        self.assertEqual(
+            {"GIT_CONFIG_NOSYSTEM", *RELEASE_COMMIT_AUTHOR},
+            {name for name in env if name.startswith("GIT_")},
+        )
+        self.assertEqual(RELEASE_COMMIT_AUTHOR["GIT_AUTHOR_NAME"], env["GIT_AUTHOR_NAME"])
+
+    def test_a_release_never_touches_the_repository_that_the_caller_points_git_at(self) -> None:
+        decoy = self.root / "decoy"
+        decoy.mkdir()
+        clean = release_environment(self.root)
+        git(decoy, clean, "init", "--quiet")
+        git(decoy, clean, "commit", "--quiet", "--allow-empty", "--message", "the real repository")
+        before = git(decoy, clean, "rev-parse", "HEAD")
+        pointing = {
+            "GIT_DIR": str(decoy / ".git"),
+            "GIT_WORK_TREE": str(decoy),
+            "GIT_INDEX_FILE": str(decoy / ".git/index"),
+        }
+
+        with mock.patch.dict(os.environ, pointing):
+            self.root = self.root / "release"
+            self.root.mkdir()
+            result, env = self.release_in_a_fresh_repository()
+
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(VERSION, git(self.root, env, "tag", "--list", VERSION))
+        self.assertEqual(before, git(decoy, clean, "rev-parse", "HEAD"))
+        self.assertEqual("", git(decoy, clean, "tag", "--list"))
+        self.assertEqual("", git(decoy, clean, "status", "--porcelain"))
 
 
 class CiRefCheckTest(unittest.TestCase):
