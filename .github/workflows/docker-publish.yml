@@ -205,13 +205,15 @@ jobs:
           upload-artifact: false   # kept by the next step, which reports the artifact's ID
 
       # Kept 7 days, as the other build records are. The push job fetches it by ID, as it
-      # does the image, and never deletes it: it stays readable after the run.
+      # does the image, and never deletes it: it stays readable after the run. Named for the
+      # run and its attempt: "Re-run failed jobs" runs this job again in the same run, and an
+      # artifact name that exists already fails the upload.
       - name: Keep the SBOM
         id: sbom
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: sbom-${{ inputs.image-name }}.spdx.json
+          name: sbom-${{ inputs.image-name }}.spdx.json-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/sbom.spdx.json
           retention-days: 7
           if-no-files-found: error

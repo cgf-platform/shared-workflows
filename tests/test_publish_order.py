@@ -94,6 +94,10 @@ SIGN_ID = "sign"
 ATTEST_ID = "attest"
 SBOM_FILE = "${{ runner.temp }}/sbom.spdx.json"
 HANDOVER_NAME = "image-${{ github.run_id }}-${{ github.run_attempt }}"
+# A re-run of the build job (after a transient failure of the hand-over) uploads again in the same
+# run, and an artifact name that already exists in the run fails the upload: the name carries the
+# attempt. Nothing reads it by name: the push job reads by the ID the build job reported.
+SBOM_NAME = "sbom-${{ inputs.image-name }}.spdx.json-${{ github.run_id }}-${{ github.run_attempt }}"
 RECORDED_IMAGE_ID = "${{ needs.build.outputs.image-id }}"
 RECORDED_ARTIFACT_ID = "${{ needs.build.outputs.artifact-id }}"
 RECORDED_SBOM_ARTIFACT_ID = "${{ needs.build.outputs.sbom-artifact-id }}"
@@ -884,7 +888,7 @@ class SigningTest(unittest.TestCase):
                 self.assertEqual(SBOM_FILE, generation["with"]["output-file"])
                 self.assertFalse(is_set(generation["with"]["upload-artifact"]))
                 self.assertEqual(SBOM_FILE, upload["with"]["path"])
-                self.assertEqual("sbom-${{ inputs.image-name }}.spdx.json", upload["with"]["name"])
+                self.assertEqual(SBOM_NAME, upload["with"]["name"])
                 self.assertEqual("7", str(upload["with"]["retention-days"]))
                 self.assertEqual("error", upload["with"]["if-no-files-found"])
                 self.assertEqual(
@@ -893,6 +897,15 @@ class SigningTest(unittest.TestCase):
                 )
                 self.assertLess(steps.index(generation), steps.index(upload))
                 self.assertLess(index_of(steps, is_scan), steps.index(generation))
+
+    def test_the_sbom_artifact_name_carries_the_run_and_its_attempt_and_nothing_reads_it_by_name(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            with self.subTest(name):
+                steps = steps_of(read(name), BUILD_JOB)
+                upload = steps[index_of(steps, is_sbom_upload)]
+
+                self.assertTrue(upload["with"]["name"].endswith("-${{ github.run_id }}-${{ github.run_attempt }}"))
+                self.assertNotIn("sbom-${{", json.dumps(job_of(read(name), PUSH_JOB)))
 
     def test_the_sbom_is_attested_so_it_is_not_optional_and_a_failure_to_make_it_stops_the_build(self) -> None:
         for name in PUBLISH_WORKFLOWS:

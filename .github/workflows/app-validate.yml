@@ -39,7 +39,8 @@ on:
         description: >-
           Node.js version of the verify job. When set, the job installs the dependencies
           with `npm ci` (the npm cache is keyed on package-lock.json) before the command
-          and writes a CycloneDX SBOM after it (artifact `sbom-client`, kept 7 days).
+          and writes a CycloneDX SBOM after it (artifact `sbom-client-<run id>-<attempt>`,
+          kept 7 days).
           Empty (default): no Node setup, no SBOM; the command runs as it is.
         required: false
         type: string
@@ -133,11 +134,13 @@ jobs:
         if: ${{ inputs.node-version != '' }}
         run: npx @cyclonedx/cyclonedx-npm@4.2.1 --output-file sbom.json
 
+      # Named for the run and its attempt: a re-run of this job uploads again in the same run,
+      # and an artifact name that exists already fails the upload.
       - name: Upload the SBOM
         if: ${{ inputs.node-version != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: sbom-client
+          name: sbom-client-${{ github.run_id }}-${{ github.run_attempt }}
           path: sbom.json
           retention-days: 7
           if-no-files-found: error

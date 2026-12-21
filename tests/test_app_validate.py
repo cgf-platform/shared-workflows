@@ -585,12 +585,14 @@ class VerifyJobTest(unittest.TestCase):
             setup["with"],
         )
 
-    def test_the_sbom_artifact_is_kept_a_week_and_must_exist(self) -> None:
+    def test_the_sbom_artifact_is_kept_a_week_and_must_exist_and_its_name_carries_the_attempt(self) -> None:
+        # A re-run of the job uploads again in the same run, and a name that exists already
+        # fails the upload.
         upload = only(steps("verify"), "SBOM upload", uses_prefix(UPLOAD_ARTIFACT))
 
         self.assertEqual(
             {
-                "name": "sbom-client",
+                "name": "sbom-client-${{ github.run_id }}-${{ github.run_attempt }}",
                 "path": "sbom.json",
                 "retention-days": 7,
                 "if-no-files-found": "error",
