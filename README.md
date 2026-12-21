@@ -100,6 +100,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
+      actions: write
     uses: cgf-platform/shared-workflows/.github/workflows/service-publish.yml@v4.1.0
     with:
       image-name: order-service
@@ -112,12 +114,24 @@ A Dockerfile app calls `docker-publish.yml` the same way, with no secrets, and m
 `image-check: scripts/verify-image.sh`. Both build the image once, scan it, and only
 then push it as `main-<sha>` and move the `main` alias. They expose `image` and
 `digest`; consume the digest. They refuse to run from any ref but `refs/heads/main`.
-`GPR_KEY` stays read-only here: it is the only credential the build step is given.
-Logging in to the registry only after the vulnerability gate is defence in depth, not
-isolation: the job's `GITHUB_TOKEN` (with `packages: write`) is granted to the whole job,
-and a process an earlier step leaves running can outlive that step and read the
-credential once it is written. `service-publish` runs Gradle with `--no-daemon` for that
-reason. Isolating the push in its own job is a platform decision, not made here.
+
+The caller grants all four permissions above, as the ceiling of the called workflow's
+jobs: `packages: write` pushes, `id-token: write` is for the keyless signing of the
+pushed digest (the push job only), and `actions: write` lets the push job delete the
+hand-over artifact. A caller that grants less fails at startup. Each workflow has two
+jobs. `build` holds `contents: read` and `packages: read` and no registry login: the
+caller's Gradle build, Dockerfile and image check run there, and the read-only `GPR_*`
+pair is given to that job only. It hands the scanned image over as a run artifact
+(`image-<run id>-<attempt>`, one day) and records its ID. `push` holds the write scopes
+and no secret of the caller, and runs none of the caller's code: it loads the artifact,
+refuses to log in unless the loaded image has the recorded ID, pushes, moves `main`, and
+deletes the artifact. What is isolated is the registry credential: nothing the caller's
+code starts can read it, because it exists only in a job that code never runs in. The
+build job still decides what is scanned; the ID check catches an archive that is not the
+image it recorded, not a compromised build job.
+
+Re-run all jobs of a failed publication rather than only the failed ones: the push job
+looks for the artifact its own attempt number names, so re-running it alone finds none.
 
 Both use the GitHub Actions cache (Gradle's, Buildx's `type=gha`). The cache is safe
 only while no workflow that runs with the default branch's cache scope
@@ -269,12 +283,15 @@ blocks), `publish-latest` (`false`), `timeout-minutes` (`45`).
 For Dockerfile apps such as the Next.js frontends.
 
 **`service-publish`** — `image-name` (required), `java-version` (empty, as above),
-`severity-cutoff` (`high`), `vulnerability-exceptions-file`
-(`.github/vulnerability-exceptions.json`), `timeout-minutes` (`45`). Secrets (optional,
+`builder` (the Paketo `builder-noble-java-tiny`, pinned by digest: two builds of one
+commit use one builder, and Renovate bumps the pin), `severity-cutoff` (`high`),
+`vulnerability-exceptions-file` (`.github/vulnerability-exceptions.json`),
+`timeout-minutes` (`45`, the build job; the push job has 15). Secrets (optional,
 read-only): `GPR_USER`, `GPR_KEY`. Outputs `image`, `digest`. Needs the Spring Boot
-Gradle plugin 4.1 or later: the `org.opencontainers.image.source` and `.revision` labels
-reach Paketo's image-labels buildpack through `bootBuildImage --environment`
-(`BP_OCI_SOURCE`, `BP_OCI_REVISION`), and the job fails if the image lacks them.
+Gradle plugin 4.1 or later: the builder reaches `bootBuildImage` through `--builder`, and
+the `org.opencontainers.image.source` and `.revision` labels reach Paketo's image-labels
+buildpack through `bootBuildImage --environment` (`BP_OCI_SOURCE`, `BP_OCI_REVISION`);
+the job fails if the image lacks them.
 
 **`docker-publish`** — `image-name` (required), `context` (`.`), `image-check` (empty:
 path of an executable script in the app repo, run before the scan and the push with
@@ -379,17 +396,23 @@ is blocked with no way to see why. The gate always writes the finding table to t
 run summary first.
 
 **Scan before push, and fail closed.** The publish workflows build into the runner's
-engine, record the image ID, scan, gate, and only then log in to the registry and push
-the image whose ID was recorded; `main` moves last, and only to the digest just pushed.
-The gate fails closed by itself: a scan that left no report, an unreadable one or one
-that is not SARIF fails it, so a scan that wrote nothing cannot read as "nothing found".
-The late login is defence in depth (see
-[Usage](#publishing-every-push-to-main-without-a-version)).
+engine, record the image ID, scan and gate in a `build` job that holds no write scope,
+and hand the image over as a run artifact. Only then does a separate `push` job, the
+only one with a registry credential, load it, check that the loaded image has the
+recorded ID, log in and push it; `main` moves last, and only to the digest just pushed;
+the artifact is then deleted. The gate fails closed by itself: a scan that left no
+report, an unreadable one or one that is not SARIF fails it, so a scan that wrote nothing
+cannot read as "nothing found". The registry credential is isolated by the job boundary
+(see [Usage](#publishing-every-push-to-main-without-a-version)), not by the order of
+steps within one job.
 [`tests/test_publish_order.py`](tests/test_publish_order.py) parses the workflows and
-fails if a registry write it recognises (listed in the test) or the login moves above
-the gate, if the ID record, the scan and the gate leave that order, if the scan or the
-gate carries an `if:`, or if a step from the scan to the `main` alias could fail
-without stopping the job.
+fails if the push job stops needing the build job, if the build job gets a registry
+login or a registry write it recognises (listed in the test) or more than read
+permissions, if the push job writes to the registry other than by the push and then the
+`main` alias, if the ID record, the scan, the gate and the hand-over leave that order, if
+the scan or the gate carries an `if:`, if the load stops checking the recorded ID before
+the login, or if a step from the scan to the `main` alias could fail without stopping the
+job.
 `docker-release` predates this rule and pushes without a scan; see the
 [changelog](CHANGELOG.md).
 

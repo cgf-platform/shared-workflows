@@ -1,23 +1,31 @@
-"""Order tests for the publish workflows: their own steps scan before they push.
+"""Order and scope tests for the publish workflows: they scan before they push.
 
-service-publish and docker-publish build an image, record its ID, scan it, gate, and only
-then push. The gate fails when the scan left no usable report, so a scan that wrote
-nothing cannot let an image through. The gate and the image check have their own tests.
-What is pinned here, on the parsed workflows, is:
-- the ID record, the scan, the gate, the login, the push and the `main` alias each exist
-  once, in that order;
-- the scan and the gate carry no `if:`, and no step from the scan to the alias has
-  `continue-on-error`; the push and the alias run only on success;
-- the push step re-reads the image ID and refuses one that differs from the recorded ID;
-- among the workflow's own steps, only the push and then the alias write to the
-  registry, in the forms listed at RUN_REGISTRY_WRITE.
-No linter checks these: swap two steps, or put an `if:` on the gate, and actionlint,
-zizmor and the helpers' own tests all stay green while an unscanned image is pushed.
+service-publish and docker-publish have two jobs. `build` builds the image, records its ID,
+scans it, gates, and only then hands the image over as a run artifact; it holds no write
+scope. `push` needs `build`, loads the artifact, checks that the loaded image has the ID
+recorded before the scan, and only then logs in and pushes; it is the only job that can
+write to the registry. The gate fails when the scan left no usable report, so a scan that
+wrote nothing cannot let an image through. The gate and the image check have their own
+tests. What is pinned here, on the parsed workflows, is:
+- the jobs are `build` and `push`, `push` needs only `build` and cannot run after a failed
+  build, and the build job has the read-only permissions and no registry credential;
+- in `build`, the ID record, the scan, the gate and the hand-over each exist once, in that
+  order; the scan and the gate carry no `if:`, and nothing from the scan to the hand-over
+  has `continue-on-error`; nothing in `build` writes to the registry;
+- in `push`, the download, the load that checks the image ID, the login, the push and the
+  `main` alias each exist once, in that order; only the push and then the alias write to
+  the registry, in the forms listed at RUN_REGISTRY_WRITE; the push re-reads the image ID
+  and refuses one that differs from the recorded ID; the hand-over artifact is deleted last;
+- the hand-over artifact is named for the run and its attempt, and kept one day.
+No linter checks these: swap two steps, drop the `needs:`, or put an `if:` on the gate, and
+actionlint, zizmor and the helpers' own tests all stay green while an unscanned image is
+pushed.
 
 Limits: the test reads workflow files, not what runs. A script from the caller's repo
 (the image check, the build script) can write to a registry in ways no workflow text
-shows, and a registry write in a form not listed goes unseen; the late registry login
-is the only, partial, defence there.
+shows, and a registry write in a form not listed goes unseen; the build job holding no
+registry credential and no write scope is the defence there, and the push job runs none
+of the caller's code.
 
 The workflows are parsed with Ruby's standard YAML library (Psych, on libyaml), through
 yaml_helpers.py. Without `ruby` the tests fail; they never skip.
@@ -28,9 +36,15 @@ Run from the repo root:  python3 -m unittest discover -s tests -v
 from __future__ import annotations
 
 import copy
+import gzip
+import json
+import os
 import re
+import stat
 import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 from typing import Callable
 from unittest import mock
 
@@ -40,13 +54,31 @@ SERVICE_PUBLISH = "service-publish.yml"
 DOCKER_PUBLISH = "docker-publish.yml"
 PUBLISH_WORKFLOWS = (SERVICE_PUBLISH, DOCKER_PUBLISH)
 
+BUILD_JOB = "build"
+PUSH_JOB = "push"
 SCAN_ACTION = "anchore/scan-action@"
 GATE_ACTION = "cgf-platform/shared-workflows/.github/actions/vulnerability-gate@"
 LOGIN_ACTION = "docker/login-action@"
+UPLOAD_ACTION = "actions/upload-artifact@"
+DOWNLOAD_ACTION = "actions/download-artifact@"
+CHECKOUT_ACTION = "actions/checkout@"
+BUILD_ACTION = "docker/build-push-action@"
 IMAGE_ID = "image-id"
+SAVE_ID = "save"
+HANDOVER_ID = "handover"
+LOAD_ID = "load-image"
 PUSH_ID = "push"
 MAIN_ALIAS_ID = "tag-main"
+DELETE_ID = "delete-handover"
 IMAGE_CHECK_ID = "image-check"
+HANDOVER_NAME = "image-${{ github.run_id }}-${{ github.run_attempt }}"
+RECORDED_IMAGE_ID = "${{ needs.build.outputs.image-id }}"
+BUILDER_DEFAULT = re.compile(
+    r"paketobuildpacks/builder-noble-java-tiny(?::[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}"
+)
+BUILDER_RENOVATE_HINT = (
+    "# renovate: datasource=docker depName=paketobuildpacks/builder-noble-java-tiny"
+)
 
 # The registry writes this test recognises, and only these:
 # - in a `run:` script (continuation lines joined, comment lines dropped): `docker push`,
@@ -57,7 +89,7 @@ IMAGE_CHECK_ID = "image-check"
 # - in a step's `with:`, a `push` input that is not literally false (`true`, or an
 #   expression), or an `outputs` input with `push=true` or `type=registry`.
 # A script from the caller's repo, or a build script that publishes by itself, is out of
-# its sight; there the late registry login is the remaining defence.
+# its sight; there the build job's lack of any registry credential is the remaining defence.
 RUN_REGISTRY_WRITE = re.compile(
     r"\bdocker\s+(?:image\s+|manifest\s+)?push\b"
     r"|\bdocker\s+(?:buildx\s+)?build\b.*(?:--push\b|push=true|type=registry)"
@@ -66,29 +98,61 @@ RUN_REGISTRY_WRITE = re.compile(
     r"|\b(?:crane|skopeo|oras)\b"
 )
 OUTPUTS_THAT_PUSH = re.compile(r"push=true|type=registry")
-# The push step's image-ID guard: SCANNED_ID comes from the record step, and before the
-# step's first registry write the script re-reads the tag's image ID, compares it with
-# SCANNED_ID (refusing an empty one) and exits 1 on a mismatch.
-SCANNED_ID_FROM_RECORD = re.compile(r"\$\{\{\s*steps\.image-id\.outputs\.id\s*\}\}")
+SECRET_REFERENCE = re.compile(r"\bsecrets\.([A-Za-z_][\w-]*)")
+READ_ONLY_PACKAGE_SECRETS = {"GPR_USER", "GPR_KEY"}
+# The push step's image-ID guard: SCANNED_ID comes from the build job's record of the ID, and
+# before the step's first registry write the script re-reads the tag's image ID, compares it
+# with SCANNED_ID (refusing an empty one) and exits 1 on a mismatch.
+SCANNED_ID_FROM_RECORD = re.compile(r"\$\{\{\s*needs\.build\.outputs\.image-id\s*\}\}")
 GUARD_PARTS = (
     re.compile(r"docker\s+image\s+inspect\s+--format\s+'\{\{\.Id\}\}'\s+\"\$IMAGE:\$TAG\""),
     re.compile(r"-z\s+\"\$SCANNED_ID\""),
     re.compile(r"!=\s*\"\$SCANNED_ID\""),
     re.compile(r"\bexit\s+1\b"),
 )
-# A status function in `if:` lets a step run after an earlier step has failed.
+# The load step's guard, in this order: the archive is loaded, the tag's image ID is read,
+# an empty expected ID or a different one is refused with an error naming both IDs, exit 1.
+LOAD_GUARD_PARTS = (
+    re.compile(r"\bgunzip\b[^\n]*\|\s*docker\s+load\b"),
+    re.compile(r"docker\s+image\s+inspect\s+--format\s+'\{\{\.Id\}\}'\s+\"\$IMAGE:\$TAG\""),
+    re.compile(r"-z\s+\"\$EXPECTED_ID\""),
+    re.compile(r"!=\s*\"\$EXPECTED_ID\""),
+    re.compile(r"::error\b[^\n]*\$\{?loaded_id\b[^\n]*\$\{?EXPECTED_ID\b"),
+    re.compile(r"\bexit\s+1\b"),
+)
+# A status function in `if:` lets a step or a job run after an earlier one has failed.
 RUNS_AFTER_FAILURE = re.compile(r"\b(?:always|failure|cancelled)\s*\(")
+EXPRESSION = re.compile(r"\$\{\{")
 
 
-def steps_of(workflow: object) -> list[dict]:
+def job_of(workflow: object, job_id: str) -> dict:
     jobs = workflow.get("jobs") if isinstance(workflow, dict) else None
-    if not isinstance(jobs, dict) or len(jobs) != 1:
-        raise ValueError("expected a workflow with exactly one job")
-    job = next(iter(jobs.values()))
-    steps = job.get("steps") if isinstance(job, dict) else None
+    job = jobs.get(job_id) if isinstance(jobs, dict) else None
+    if not isinstance(job, dict):
+        raise ValueError(f"expected a workflow with a job {job_id!r}")
+    return job
+
+
+def steps_of(workflow: object, job_id: str) -> list[dict]:
+    steps = job_of(workflow, job_id).get("steps")
     if not isinstance(steps, list) or not all(isinstance(s, dict) for s in steps):
-        raise ValueError("expected the job to have a list of steps")
+        raise ValueError(f"expected job {job_id!r} to have a list of steps")
     return steps
+
+
+def all_steps(workflow: object) -> list[dict]:
+    """Every step of the workflow, the build job's first, as the same objects."""
+    return [step for job_id in (BUILD_JOB, PUSH_JOB) for step in steps_of(workflow, job_id)]
+
+
+def needs_of(job: dict) -> list:
+    needs = job.get("needs")
+    return needs if isinstance(needs, list) else [needs]
+
+
+def workflow_call(workflow: dict) -> dict:
+    # Ruby's YAML reads the bare key `on` as the boolean true, which JSON spells "true".
+    return (workflow.get("on") or workflow["true"])["workflow_call"]
 
 
 def label(step: dict) -> str:
@@ -111,6 +175,22 @@ def is_gate(step: dict) -> bool:
     return uses(step).startswith(GATE_ACTION)
 
 
+def is_handover(step: dict) -> bool:
+    return step.get("id") == HANDOVER_ID and uses(step).startswith(UPLOAD_ACTION)
+
+
+def is_save(step: dict) -> bool:
+    return step.get("id") == SAVE_ID
+
+
+def is_download(step: dict) -> bool:
+    return uses(step).startswith(DOWNLOAD_ACTION)
+
+
+def is_load(step: dict) -> bool:
+    return step.get("id") == LOAD_ID
+
+
 def is_login(step: dict) -> bool:
     return uses(step).startswith(LOGIN_ACTION)
 
@@ -121,6 +201,10 @@ def is_push(step: dict) -> bool:
 
 def is_main_alias(step: dict) -> bool:
     return step.get("id") == MAIN_ALIAS_ID
+
+
+def is_delete(step: dict) -> bool:
+    return step.get("id") == DELETE_ID
 
 
 def is_set(value: object) -> bool:
@@ -157,6 +241,20 @@ def guards_the_scanned_id(step: dict) -> bool:
     return all(part.search(before_write) for part in GUARD_PARTS)
 
 
+def loads_and_checks_the_image_id(step: dict) -> bool:
+    env = step.get("env")
+    if not isinstance(env, dict) or env.get("EXPECTED_ID") != RECORDED_IMAGE_ID:
+        return False
+    script = shell_code(str(step.get("run", "")))
+    position = 0
+    for part in LOAD_GUARD_PARTS:
+        found = part.search(script, position)
+        if found is None:
+            return False
+        position = found.end()
+    return True
+
+
 def single_index(
     steps: list[dict], what: str, predicate: Callable[[dict], bool], problems: list[str]
 ) -> int | None:
@@ -167,69 +265,123 @@ def single_index(
     return matches[0]
 
 
-def order_violations(workflow: dict) -> list[str]:
-    """The mistakes below, in this workflow's steps, that would let an unscanned image out.
+def writers_in(steps: list[dict]) -> list[int]:
+    return [i for i, step in enumerate(steps) if writes_to_registry(step)]
 
-    Checked: the steps that must exist once each; which steps write to the registry
-    (see RUN_REGISTRY_WRITE); their order; `if:` on the scan and the gate;
-    `continue-on-error` from the scan to the main alias; the push step's image-ID guard
-    (see GUARD_PARTS); and status functions in the `if:` of the push and the alias. An
-    empty list means none of these was found.
-    """
-    steps = steps_of(workflow)
+
+def listed(steps: list[dict], indexes: list[int]) -> str:
+    return ", ".join(f"'{label(steps[i])}'" for i in indexes)
+
+
+def misordered(steps: list[dict], pairs: tuple[tuple[int, int, str], ...]) -> list[str]:
+    return [
+        f"'{label(steps[earlier])}' must come before '{label(steps[later])}': {why}"
+        for earlier, later, why in pairs
+        if earlier > later
+    ]
+
+
+def not_stopping(steps: list[dict], indexes: tuple[int, ...]) -> list[str]:
+    return [
+        f"'{label(steps[i])}' has continue-on-error; its failure must stop the job"
+        for i in indexes
+        if is_set(steps[i].get("continue-on-error"))
+    ]
+
+
+def push_job_problems(job: dict) -> list[str]:
+    problems: list[str] = []
+    if needs_of(job) != [BUILD_JOB]:
+        problems.append(
+            f"the push job must need exactly the {BUILD_JOB} job, which scans and gates "
+            f"(needs: {job.get('needs')!r})"
+        )
+    condition = str(job.get("if", ""))
+    if RUNS_AFTER_FAILURE.search(condition):
+        problems.append(f"the push job can run after a failed build (if: {condition})")
+    return problems
+
+
+def build_job_problems(steps: list[dict]) -> list[str]:
+    """What, in the build job's steps, would let an unscanned image leave it."""
     problems: list[str] = []
     record = single_index(steps, f"`id: {IMAGE_ID}`", is_image_id, problems)
     scan = single_index(steps, "scan", is_scan, problems)
     gate = single_index(steps, "vulnerability gate", is_gate, problems)
-    login = single_index(steps, "registry login", is_login, problems)
-    push = single_index(steps, f"`id: {PUSH_ID}`", is_push, problems)
-    alias = single_index(steps, f"`id: {MAIN_ALIAS_ID}`", is_main_alias, problems)
-    if record is None or scan is None or gate is None:
-        return problems
-    if login is None or push is None or alias is None:
+    handover = single_index(steps, f"hand-over `id: {HANDOVER_ID}`", is_handover, problems)
+    if record is None or scan is None or gate is None or handover is None:
         return problems
 
-    writers = [i for i, step in enumerate(steps) if writes_to_registry(step)]
-    if writers != [push, alias]:
+    if any(is_login(step) for step in steps):
         problems.append(
-            "only the push, then the main alias, may write to the registry; writes found in "
-            + ", ".join(f"'{label(steps[i])}'" for i in writers)
+            "the registry login belongs to the push job: the build job holds no registry credential"
         )
-
-    for earlier, later, why in (
-        (record, scan, "the push compares the image ID recorded before the scan"),
-        (scan, gate, "the gate reads the scan's report, and fails without one"),
-        (gate, login, "the registry credential is written only after the gate"),
-        (gate, push, "nothing is pushed before the gate has passed"),
-        (push, alias, "`main` only moves to a digest that is already pushed"),
-    ):
-        if earlier > later:
-            problems.append(
-                f"'{label(steps[earlier])}' must come before '{label(steps[later])}': {why}"
-            )
-
-    # A skipped step does not fail the job: a condition on either of these lets the push run
-    # on an image nothing examined.
+    writers = writers_in(steps)
+    if writers:
+        problems.append(
+            "the build job must not write to the registry; writes found in "
+            + listed(steps, writers)
+        )
+    problems += misordered(
+        steps,
+        (
+            (record, scan, "the push compares the image ID recorded before the scan"),
+            (scan, gate, "the gate reads the scan's report, and fails without one"),
+            (gate, handover, "nothing leaves the build job before the gate has passed"),
+        ),
+    )
+    # A skipped step does not fail the job: a condition on either of these lets the image
+    # be handed over, and pushed, though nothing examined it.
     for index in (scan, gate):
         if "if" in steps[index]:
             problems.append(
                 f"'{label(steps[index])}' has an `if:`; skipping it would let the push through"
             )
+    problems += not_stopping(steps, (scan, gate, handover))
+    return problems
 
-    # Every step from the scan on must stop the job when it fails: the push must never run
-    # after a scan or a gate that did not pass.
-    for index in (scan, gate, push, alias):
-        if is_set(steps[index].get("continue-on-error")):
-            problems.append(
-                f"'{label(steps[index])}' has continue-on-error; its failure must stop the job"
-            )
 
+def push_steps_problems(steps: list[dict]) -> list[str]:
+    """What, in the push job's steps, would push an image that was not scanned."""
+    problems: list[str] = []
+    download = single_index(steps, "download", is_download, problems)
+    load = single_index(steps, f"`id: {LOAD_ID}`", is_load, problems)
+    login = single_index(steps, "registry login", is_login, problems)
+    push = single_index(steps, f"`id: {PUSH_ID}`", is_push, problems)
+    alias = single_index(steps, f"`id: {MAIN_ALIAS_ID}`", is_main_alias, problems)
+    delete = single_index(steps, f"`id: {DELETE_ID}`", is_delete, problems)
+    if None in (download, load, login, push, alias, delete):
+        return problems
+
+    writers = writers_in(steps)
+    if writers != [push, alias]:
+        problems.append(
+            "only the push, then the main alias, may write to the registry; writes found in "
+            + listed(steps, writers)
+        )
+    problems += misordered(
+        steps,
+        (
+            (download, load, "the image is loaded from what was downloaded"),
+            (load, login, "the registry credential is written only after the loaded ID is checked"),
+            (login, push, "the push needs the registry credential"),
+            (push, alias, "`main` only moves to a digest that is already pushed"),
+            (alias, delete, "the hand-over is deleted only once the image is published"),
+        ),
+    )
+    problems += not_stopping(steps, (download, load, login, push, alias))
+
+    if not loads_and_checks_the_image_id(steps[load]):
+        problems.append(
+            f"'{label(steps[load])}' lacks the loaded-image guard: EXPECTED_ID from "
+            f"`needs.build.outputs.{IMAGE_ID}`, compared with the loaded tag's image ID, an "
+            "error naming both IDs and exit 1 on a mismatch"
+        )
     if not guards_the_scanned_id(steps[push]):
         problems.append(
             f"'{label(steps[push])}' lacks the image-ID guard: SCANNED_ID from "
-            f"`steps.{IMAGE_ID}.outputs.id`, compared with the tag's image ID before the push"
+            f"`needs.build.outputs.{IMAGE_ID}`, compared with the tag's image ID before the push"
         )
-
     for index in (push, alias):
         condition = str(steps[index].get("if", ""))
         if RUNS_AFTER_FAILURE.search(condition):
@@ -239,12 +391,45 @@ def order_violations(workflow: dict) -> list[str]:
     return problems
 
 
+def order_violations(workflow: dict) -> list[str]:
+    """The mistakes below, in this workflow, that would let an unscanned image out.
+
+    Checked: the two jobs; that the push job needs only the build job and cannot run after a
+    failed one; in the build job, the steps that must exist once each, their order, the
+    registry writes (see RUN_REGISTRY_WRITE), the login, `if:` on the scan and the gate and
+    `continue-on-error` from the scan to the hand-over; in the push job, the steps that must
+    exist once each, their order, the registry writes, `continue-on-error`, the loaded-image
+    guard (see LOAD_GUARD_PARTS), the push's image-ID guard (see GUARD_PARTS), and status
+    functions in the `if:` of the push and the alias. An empty list means none was found.
+    """
+    jobs = workflow.get("jobs") if isinstance(workflow, dict) else None
+    if not isinstance(jobs, dict) or set(jobs) != {BUILD_JOB, PUSH_JOB}:
+        return [f"expected exactly the jobs {BUILD_JOB} and {PUSH_JOB}"]
+    return (
+        push_job_problems(job_of(workflow, PUSH_JOB))
+        + build_job_problems(steps_of(workflow, BUILD_JOB))
+        + push_steps_problems(steps_of(workflow, PUSH_JOB))
+    )
+
+
 # -- edits a careless change could make --------------------------------------
 
 
+def locate(workflow: dict, predicate: Callable[[dict], bool]) -> tuple[str, int]:
+    found = [
+        (job_id, i)
+        for job_id in (BUILD_JOB, PUSH_JOB)
+        for i, step in enumerate(steps_of(workflow, job_id))
+        if predicate(step)
+    ]
+    assert len(found) == 1, f"expected one matching step, found {len(found)}"
+    return found[0]
+
+
 def edited(workflow: dict, change: Callable[[list[dict]], None]) -> dict:
+    """The workflow after `change` edits the fields of its steps (all steps, build job first)."""
     result = copy.deepcopy(workflow)
-    change(steps_of(result))
+    change(all_steps(result))
     return result
 
 
@@ -255,23 +440,51 @@ def index_of(steps: list[dict], predicate: Callable[[dict], bool]) -> int:
 
 
 def swapped(workflow: dict, first: Callable[[dict], bool], second: Callable[[dict], bool]) -> dict:
-    def change(steps: list[dict]) -> None:
-        a, b = index_of(steps, first), index_of(steps, second)
-        steps[a], steps[b] = steps[b], steps[a]
-
-    return edited(workflow, change)
+    result = copy.deepcopy(workflow)
+    (job_a, a), (job_b, b) = locate(result, first), locate(result, second)
+    assert job_a == job_b, "steps of two jobs cannot trade places"
+    steps = steps_of(result, job_a)
+    steps[a], steps[b] = steps[b], steps[a]
+    return result
 
 
 def with_key(workflow: dict, target: Callable[[dict], bool], key: str, value: object) -> dict:
-    return edited(workflow, lambda steps: steps[index_of(steps, target)].__setitem__(key, value))
+    result = copy.deepcopy(workflow)
+    job_id, i = locate(result, target)
+    steps_of(result, job_id)[i][key] = value
+    return result
 
 
 def without(workflow: dict, target: Callable[[dict], bool]) -> dict:
-    return edited(workflow, lambda steps: steps.pop(index_of(steps, target)))
+    result = copy.deepcopy(workflow)
+    job_id, i = locate(result, target)
+    steps_of(result, job_id).pop(i)
+    return result
 
 
 def with_step_before(workflow: dict, target: Callable[[dict], bool], step: dict) -> dict:
-    return edited(workflow, lambda steps: steps.insert(index_of(steps, target), step))
+    result = copy.deepcopy(workflow)
+    job_id, i = locate(result, target)
+    steps_of(result, job_id).insert(i, step)
+    return result
+
+
+def moved_before(
+    workflow: dict, step: Callable[[dict], bool], target: Callable[[dict], bool]
+) -> dict:
+    """The step taken out of its job and put in front of `target`, in the target's job."""
+    result = copy.deepcopy(workflow)
+    job_id, i = locate(result, step)
+    moved = steps_of(result, job_id).pop(i)
+    target_job, j = locate(result, target)
+    steps_of(result, target_job).insert(j, moved)
+    return result
+
+
+def with_job_key(workflow: dict, job_id: str, key: str, value: object) -> dict:
+    result = copy.deepcopy(workflow)
+    job_of(result, job_id)[key] = value
+    return result
 
 
 def with_condition_text(text: str, step_name: str, condition: list[str]) -> str:
@@ -299,12 +512,314 @@ class PublishOrderTest(unittest.TestCase):
         self.assertEqual([], order_violations(read(DOCKER_PUBLISH)))
 
     def test_docker_publish_runs_the_image_check_before_recording_and_scanning(self) -> None:
-        steps = steps_of(read(DOCKER_PUBLISH))
+        steps = steps_of(read(DOCKER_PUBLISH), BUILD_JOB)
         check = index_of(steps, lambda s: s.get("id") == IMAGE_CHECK_ID)
 
         self.assertLess(check, index_of(steps, is_image_id))
         self.assertLess(check, index_of(steps, is_scan))
         self.assertFalse(is_set(steps[check].get("continue-on-error")))
+
+    def test_publication_from_anything_but_main_is_refused_first_in_the_build_job(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            with self.subTest(name):
+                first = steps_of(read(name), BUILD_JOB)[0]
+
+                self.assertIn('"$GITHUB_REF" != "refs/heads/main"', first["run"])
+                self.assertIn("exit 1", first["run"])
+
+
+class PublishJobsTest(unittest.TestCase):
+    """The two jobs: what each holds, and how the image gets from one to the other."""
+
+    def test_the_workflow_grants_nothing_and_has_the_two_jobs(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            with self.subTest(name):
+                workflow = read(name)
+
+                self.assertEqual({}, workflow["permissions"])
+                self.assertEqual({BUILD_JOB, PUSH_JOB}, set(workflow["jobs"]))
+
+    def test_build_job_has_no_write_scope(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            with self.subTest(name):
+                build = job_of(read(name), BUILD_JOB)
+
+                self.assertEqual({"contents": "read", "packages": "read"}, build["permissions"])
+                self.assertFalse(any(is_login(step) for step in build["steps"]))
+                self.assertFalse(any(writes_to_registry(step) for step in build["steps"]))
+                self.assertLessEqual(
+                    set(SECRET_REFERENCE.findall(json.dumps(build))), READ_ONLY_PACKAGE_SECRETS
+                )
+                self.assertNotIn("github.token", json.dumps(build))
+
+    def test_push_job_holds_the_write_scope_and_no_caller_secret(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            with self.subTest(name):
+                push = job_of(read(name), PUSH_JOB)
+
+                self.assertEqual(
+                    {
+                        "contents": "read",
+                        "packages": "write",
+                        "id-token": "write",
+                        "actions": "write",
+                    },
+                    push["permissions"],
+                )
+                # The job's own token logs in and deletes the artifact; no caller secret.
+                self.assertLessEqual(set(SECRET_REFERENCE.findall(json.dumps(push))), {"GITHUB_TOKEN"})
+
+    def test_push_job_runs_none_of_the_callers_code(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            with self.subTest(name):
+                steps = steps_of(read(name), PUSH_JOB)
+
+                self.assertFalse(any(uses(step).startswith(CHECKOUT_ACTION) for step in steps))
+                self.assertFalse(any("./gradlew" in str(step.get("run", "")) for step in steps))
+
+    def test_push_job_waits_for_the_build_and_takes_its_outputs(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            with self.subTest(name):
+                workflow = read(name)
+                outputs = job_of(workflow, BUILD_JOB)["outputs"]
+
+                self.assertEqual([BUILD_JOB], needs_of(job_of(workflow, PUSH_JOB)))
+                self.assertEqual("${{ steps.image-id.outputs.id }}", outputs["image-id"])
+                self.assertEqual(
+                    "${{ steps.handover.outputs.artifact-id }}", outputs["artifact-id"]
+                )
+
+    def test_the_workflow_outputs_are_the_push_jobs(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            with self.subTest(name):
+                workflow = read(name)
+                outputs = workflow_call(workflow)["outputs"]
+
+                self.assertEqual({"image", "digest"}, set(outputs))
+                for output in ("image", "digest"):
+                    self.assertEqual(
+                        "${{ jobs.push.outputs.%s }}" % output, outputs[output]["value"]
+                    )
+                    self.assertEqual(
+                        "${{ steps.push.outputs.%s }}" % output,
+                        job_of(workflow, PUSH_JOB)["outputs"][output],
+                    )
+
+    def test_push_job_loads_and_checks_image_id(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            with self.subTest(name):
+                steps = steps_of(read(name), PUSH_JOB)
+                load = steps[index_of(steps, is_load)]
+
+                self.assertTrue(loads_and_checks_the_image_id(load))
+                self.assertLess(index_of(steps, is_download), index_of(steps, is_load))
+                self.assertLess(index_of(steps, is_load), index_of(steps, is_login))
+                self.assertEqual(
+                    RECORDED_IMAGE_ID, steps[index_of(steps, is_push)]["env"]["SCANNED_ID"]
+                )
+
+    def test_artifact_name_is_run_unique(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            with self.subTest(name):
+                workflow = read(name)
+                upload = steps_of(workflow, BUILD_JOB)
+                upload = upload[index_of(upload, is_handover)]
+                download = steps_of(workflow, PUSH_JOB)
+                download = download[index_of(download, is_download)]
+
+                self.assertEqual(HANDOVER_NAME, upload["with"]["name"])
+                self.assertEqual(HANDOVER_NAME, download["with"]["name"])
+                self.assertEqual("1", str(upload["with"]["retention-days"]))
+                self.assertEqual("error", upload["with"]["if-no-files-found"])
+
+    def test_the_image_is_saved_as_a_gzip_archive_before_it_is_handed_over(self) -> None:
+        save_command = r'docker save "\$IMAGE:\$TAG" \| gzip > "\$RUNNER_TEMP/image\.tar\.gz"'
+        for name in PUBLISH_WORKFLOWS:
+            with self.subTest(name):
+                steps = steps_of(read(name), BUILD_JOB)
+                script = shell_code(steps[index_of(steps, is_save)]["run"])
+                upload = steps[index_of(steps, is_handover)]
+
+                self.assertIn("set -euo pipefail", script)
+                self.assertRegex(script, save_command)
+                self.assertEqual("${{ runner.temp }}/image.tar.gz", upload["with"]["path"])
+                self.assertLess(index_of(steps, is_gate), index_of(steps, is_save))
+                self.assertLess(index_of(steps, is_save), index_of(steps, is_handover))
+
+    def test_push_job_deletes_handover_artifact(self) -> None:
+        delete_command = r'gh api -X DELETE "repos/\$GITHUB_REPOSITORY/actions/artifacts/\$ARTIFACT_ID"'
+        for name in PUBLISH_WORKFLOWS:
+            with self.subTest(name):
+                steps = steps_of(read(name), PUSH_JOB)
+                delete = steps[index_of(steps, is_delete)]
+                script = shell_code(delete["run"])
+
+                self.assertGreater(index_of(steps, is_delete), index_of(steps, is_main_alias))
+                self.assertEqual(
+                    "${{ needs.build.outputs.artifact-id }}", delete["env"]["ARTIFACT_ID"]
+                )
+                self.assertEqual("${{ github.token }}", delete["env"]["GH_TOKEN"])
+                self.assertRegex(script, delete_command)
+                # A failed delete is a warning: the artifact expires after one day anyway.
+                self.assertIn("::warning", script)
+                self.assertFalse(is_set(delete.get("continue-on-error")))
+                self.assertNotRegex(script, r"\bexit\s+1\b")
+
+    def test_no_expression_is_written_into_a_script(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            for job_id in (BUILD_JOB, PUSH_JOB):
+                for step in steps_of(read(name), job_id):
+                    with self.subTest(workflow=name, step=label(step)):
+                        self.assertNotRegex(str(step.get("run", "")), EXPRESSION)
+
+    def test_build_record_retention_7_days(self) -> None:
+        steps = steps_of(read(DOCKER_PUBLISH), BUILD_JOB)
+        build = steps[index_of(steps, lambda s: uses(s).startswith(BUILD_ACTION))]
+
+        self.assertEqual("7", build["env"]["DOCKER_BUILD_RECORD_RETENTION_DAYS"])
+
+
+class PushJobScriptsTest(unittest.TestCase):
+    """The push job's load and delete scripts, run for real with `docker` and `gh` faked."""
+
+    SCANNED = "sha256:" + "a" * 64
+    OTHER = "sha256:" + "b" * 64
+
+    def run_script(
+        self, step_id: str, fakes: dict[str, str], env: dict[str, str], name: str = SERVICE_PUBLISH
+    ) -> subprocess.CompletedProcess:
+        steps = steps_of(read(name), PUSH_JOB)
+        script = steps[index_of(steps, lambda s: s.get("id") == step_id)]["run"]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bin_dir = tmp_path / "bin"
+            bin_dir.mkdir()
+            for command, body in fakes.items():
+                fake = bin_dir / command
+                fake.write_text("#!/bin/sh\n" + body)
+                fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+            handover = tmp_path / "handover"
+            handover.mkdir()
+            (handover / "image.tar.gz").write_bytes(gzip.compress(b"an image archive"))
+            full_env = {
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+                "RUNNER_TEMP": tmp,
+                "IMAGE": "ghcr.io/o/app",
+                "TAG": "main-abc",
+                "GITHUB_REPOSITORY": "o/caller",
+                **env,
+            }
+            return subprocess.run(
+                ["bash", "-e", "-c", script], env=full_env, capture_output=True, text=True,
+                timeout=60, check=False,
+            )
+
+    def load(self, loaded_id: str, expected_id: str, name: str = SERVICE_PUBLISH):
+        fake_docker = (
+            'case "$1" in\n'
+            "  load) cat > /dev/null ;;\n"
+            f"  image) echo '{loaded_id}' ;;\n"
+            "esac\n"
+        )
+        return self.run_script("load-image", {"docker": fake_docker}, {"EXPECTED_ID": expected_id}, name)
+
+    def test_the_scanned_image_loads_and_the_job_goes_on(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            with self.subTest(name):
+                self.assertEqual(0, self.load(self.SCANNED, self.SCANNED, name).returncode)
+
+    def test_a_loaded_image_with_another_id_stops_the_job_and_names_both_ids(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            with self.subTest(name):
+                done = self.load(self.OTHER, self.SCANNED, name)
+
+                self.assertEqual(1, done.returncode)
+                self.assertRegex(done.stdout, r"::error[^\n]*" + self.OTHER + r"[^\n]*" + self.SCANNED)
+
+    def test_an_unrecorded_scanned_id_stops_the_job(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            with self.subTest(name):
+                self.assertEqual(1, self.load(self.OTHER, "", name).returncode)
+
+    def test_an_archive_that_cannot_be_decompressed_stops_the_job(self) -> None:
+        steps = steps_of(read(SERVICE_PUBLISH), PUSH_JOB)
+        script = steps[index_of(steps, is_load)]["run"]
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "handover").mkdir()
+            (Path(tmp) / "handover" / "image.tar.gz").write_bytes(b"not gzip")
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir()
+            fake = bin_dir / "docker"
+            fake.write_text("#!/bin/sh\ncat > /dev/null\necho sha256:x\n")
+            fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+            env = {
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "RUNNER_TEMP": tmp,
+                "IMAGE": "i", "TAG": "t", "EXPECTED_ID": "sha256:x",
+            }
+
+            done = subprocess.run(["bash", "-e", "-c", script], env=env, capture_output=True, text=True)
+
+        self.assertNotEqual(0, done.returncode)
+
+    def delete(self, gh_body: str, artifact_id: str = "42", name: str = SERVICE_PUBLISH):
+        calls = tempfile.NamedTemporaryFile("r", suffix=".calls")
+        self.addCleanup(calls.close)
+        fake_gh = f'echo "$@" >> {calls.name}\n{gh_body}\n'
+        done = self.run_script(
+            "delete-handover", {"gh": fake_gh}, {"ARTIFACT_ID": artifact_id, "GH_TOKEN": "x"}, name
+        )
+        return done, calls.read()
+
+    def test_the_artifact_is_deleted_by_its_id_in_the_callers_repository(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            with self.subTest(name):
+                done, calls = self.delete("exit 0", name=name)
+
+                self.assertEqual(0, done.returncode)
+                self.assertEqual("api -X DELETE repos/o/caller/actions/artifacts/42\n", calls)
+                self.assertNotIn("::warning", done.stdout)
+
+    def test_a_failed_delete_is_a_warning_not_a_failure(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            with self.subTest(name):
+                done, _ = self.delete("exit 1", name=name)
+
+                self.assertEqual(0, done.returncode)
+                self.assertRegex(done.stdout, r"::warning[^\n]*42")
+
+    def test_no_artifact_id_is_a_warning_and_nothing_is_called(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            with self.subTest(name):
+                done, calls = self.delete("exit 0", artifact_id="", name=name)
+
+                self.assertEqual(0, done.returncode)
+                self.assertIn("::warning", done.stdout)
+                self.assertEqual("", calls)
+
+
+class BuilderTest(unittest.TestCase):
+    def test_builder_pinned_by_digest(self) -> None:
+        workflow = read(SERVICE_PUBLISH)
+        builder = workflow_call(workflow)["inputs"]["builder"]
+        steps = steps_of(workflow, BUILD_JOB)
+        gradle = steps[index_of(steps, lambda s: "bootBuildImage" in str(s.get("run", "")))]
+
+        self.assertEqual("string", builder["type"])
+        self.assertFalse(builder["required"])
+        self.assertRegex(builder["default"], BUILDER_DEFAULT)
+        self.assertEqual("${{ inputs.builder }}", gradle["env"]["BUILDER"])
+        self.assertIn('--builder "$BUILDER"', shell_code(gradle["run"]))
+
+    def test_builder_default_carries_the_hint_renovate_reads(self) -> None:
+        lines = read_text(SERVICE_PUBLISH).splitlines()
+        default = next(
+            i for i, line in enumerate(lines) if line.strip().startswith("default: paketobuildpacks/")
+        )
+
+        self.assertEqual(BUILDER_RENOVATE_HINT, lines[default - 1].strip())
+
+    def test_docker_publish_takes_no_builder(self) -> None:
+        self.assertNotIn("builder", workflow_call(read(DOCKER_PUBLISH))["inputs"])
 
 
 class OrderCheckCatchesMistakesTest(unittest.TestCase):
@@ -314,18 +829,47 @@ class OrderCheckCatchesMistakesTest(unittest.TestCase):
         problems = order_violations(workflow)
         self.assertTrue(any(cause in p for p in problems), f"{cause!r} not in {problems}")
 
-    def test_gate_swapped_with_push_is_caught(self) -> None:
+    def test_push_job_that_does_not_wait_for_the_build_is_caught(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            for case, needs in (("no needs", None), ("another job", "other"), ("two", ["build", "x"])):
+                with self.subTest(workflow=name, case=case):
+                    workflow = read(name)
+                    if needs is None:
+                        del job_of(workflow, PUSH_JOB)["needs"]
+                    else:
+                        job_of(workflow, PUSH_JOB)["needs"] = needs
+
+                    self.assert_caught(workflow, "must need exactly the build job")
+
+    def test_push_job_that_runs_after_a_failed_build_is_caught(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            for condition in ("${{ always() }}", "${{ !cancelled() }}", "${{ failure() }}"):
+                with self.subTest(workflow=name, condition=condition):
+                    self.assert_caught(
+                        with_job_key(read(name), PUSH_JOB, "if", condition),
+                        "can run after a failed build",
+                    )
+
+    def test_gate_swapped_with_the_handover_is_caught(self) -> None:
         for name in PUBLISH_WORKFLOWS:
             with self.subTest(name):
                 self.assert_caught(
-                    swapped(read(name), is_gate, is_push), "nothing is pushed before the gate"
+                    swapped(read(name), is_gate, is_handover), "nothing leaves the build job"
                 )
 
-    def test_login_before_the_gate_is_caught(self) -> None:
+    def test_login_in_the_build_job_is_caught(self) -> None:
         for name in PUBLISH_WORKFLOWS:
             with self.subTest(name):
                 self.assert_caught(
-                    swapped(read(name), is_gate, is_login), "credential is written only after"
+                    moved_before(read(name), is_login, is_gate),
+                    "the build job holds no registry credential",
+                )
+
+    def test_login_before_the_loaded_image_is_checked_is_caught(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            with self.subTest(name):
+                self.assert_caught(
+                    swapped(read(name), is_load, is_login), "written only after the loaded ID"
                 )
 
     def test_main_alias_moved_before_the_push_is_caught(self) -> None:
@@ -333,6 +877,14 @@ class OrderCheckCatchesMistakesTest(unittest.TestCase):
             with self.subTest(name):
                 self.assert_caught(
                     swapped(read(name), is_push, is_main_alias), "`main` only moves"
+                )
+
+    def test_delete_before_the_alias_is_caught(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            with self.subTest(name):
+                self.assert_caught(
+                    swapped(read(name), is_main_alias, is_delete),
+                    "deleted only once the image is published",
                 )
 
     def test_image_id_recorded_after_the_scan_is_caught(self) -> None:
@@ -363,6 +915,33 @@ class OrderCheckCatchesMistakesTest(unittest.TestCase):
                 with self.subTest(workflow=name, case=case):
                     self.assert_caught(edited(read(name), change), "image-ID guard")
 
+    def test_load_without_the_loaded_image_guard_is_caught(self) -> None:
+        def drop_env(steps: list[dict]) -> None:
+            del steps[index_of(steps, is_load)]["env"]["EXPECTED_ID"]
+
+        def read_another_id(steps: list[dict]) -> None:
+            steps[index_of(steps, is_load)]["env"]["EXPECTED_ID"] = "${{ steps.scan.outputs.id }}"
+
+        def edit_script(old: str, new: str) -> Callable[[list[dict]], None]:
+            def change(steps: list[dict]) -> None:
+                load = steps[index_of(steps, is_load)]
+                assert old in load["run"], f"{old!r} not in the load script"
+                load["run"] = load["run"].replace(old, new)
+
+            return change
+
+        cases = {
+            "EXPECTED_ID env removed": drop_env,
+            "EXPECTED_ID from another step": read_another_id,
+            "comparison removed": edit_script('!= "$EXPECTED_ID"', "!= x"),
+            "error no longer reported": edit_script("::error", "::warning"),
+            "archive not loaded": edit_script("docker load", "cat"),
+        }
+        for name in PUBLISH_WORKFLOWS:
+            for case, change in cases.items():
+                with self.subTest(workflow=name, case=case):
+                    self.assert_caught(edited(read(name), change), "loaded-image guard")
+
     def test_gate_before_the_scan_is_caught(self) -> None:
         for name in PUBLISH_WORKFLOWS:
             with self.subTest(name):
@@ -377,6 +956,16 @@ class OrderCheckCatchesMistakesTest(unittest.TestCase):
                     "expected exactly one vulnerability gate step, found 0",
                     order_violations(without(read(name), is_gate)),
                 )
+
+    def test_missing_handover_or_download_is_caught(self) -> None:
+        cases = (
+            ("handover", is_handover, "expected exactly one hand-over `id: handover` step, found 0"),
+            ("download", is_download, "expected exactly one download step, found 0"),
+        )
+        for name in PUBLISH_WORKFLOWS:
+            for case, predicate, expected in cases:
+                with self.subTest(workflow=name, case=case):
+                    self.assertIn(expected, order_violations(without(read(name), predicate)))
 
     def test_condition_on_the_scan_or_the_gate_is_caught(self) -> None:
         cases = {
@@ -395,10 +984,14 @@ class OrderCheckCatchesMistakesTest(unittest.TestCase):
 
                     self.assert_caught(parse_yaml(text), "has an `if:`")
 
-    def test_continue_on_error_from_the_scan_to_main_is_caught(self) -> None:
+    def test_continue_on_error_from_the_scan_to_the_alias_is_caught(self) -> None:
         targets = {
             "scan": is_scan,
             "gate": is_gate,
+            "handover": is_handover,
+            "download": is_download,
+            "load": is_load,
+            "login": is_login,
             "push": is_push,
             "main alias": is_main_alias,
         }
@@ -422,7 +1015,7 @@ class OrderCheckCatchesMistakesTest(unittest.TestCase):
 
     def test_build_step_that_pushes_is_caught(self) -> None:
         def is_docker_build(step: dict) -> bool:
-            return uses(step).startswith("docker/build-push-action@")
+            return uses(step).startswith(BUILD_ACTION)
 
         def is_gradle_build(step: dict) -> bool:
             return "bootBuildImage" in str(step.get("run", ""))
@@ -443,9 +1036,11 @@ class OrderCheckCatchesMistakesTest(unittest.TestCase):
         }
         for case, (name, change) in cases.items():
             with self.subTest(case):
-                self.assert_caught(edited(read(name), change), "only the push")
+                self.assert_caught(
+                    edited(read(name), change), "the build job must not write to the registry"
+                )
 
-    def test_registry_write_before_the_gate_is_caught(self) -> None:
+    def test_registry_write_in_the_build_job_is_caught(self) -> None:
         commands = {
             "docker push": 'docker push "$IMAGE:$TAG"',
             "docker image push": 'docker image push "$IMAGE:$TAG"',
@@ -464,8 +1059,19 @@ class OrderCheckCatchesMistakesTest(unittest.TestCase):
                     sneaky = {"name": "Sneaky", "run": command}
 
                     self.assert_caught(
-                        with_step_before(read(name), is_gate, sneaky), "only the push"
+                        with_step_before(read(name), is_gate, sneaky),
+                        "the build job must not write to the registry",
                     )
+
+    def test_registry_write_in_the_push_job_besides_the_push_is_caught(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            with self.subTest(name):
+                sneaky = {"name": "Sneaky", "run": 'docker push "$IMAGE:other"'}
+
+                self.assert_caught(
+                    with_step_before(read(name), is_push, sneaky),
+                    "only the push, then the main alias",
+                )
 
 
 if __name__ == "__main__":

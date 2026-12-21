@@ -475,9 +475,11 @@ class ImageJobTest(unittest.TestCase):
         self.assertTrue(writes_to_registry(build))
 
     def test_the_image_is_built_with_the_same_actions_as_docker_publish(self) -> None:
+        published_steps = [
+            step for one in read(DOCKER_PUBLISH)["jobs"].values() for step in one["steps"]
+        ]
         published = {
-            prefix: only(read(DOCKER_PUBLISH)["jobs"]["publish"]["steps"], prefix,
-                         uses_prefix(prefix))
+            prefix: only(published_steps, prefix, uses_prefix(prefix))
             for prefix in (BUILDX, BUILD, SCAN, IMAGE_CHECK, GATE)
         }
         validated = steps("image")

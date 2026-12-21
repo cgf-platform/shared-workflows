@@ -2,21 +2,26 @@ name: docker-publish
 
 # Publication on every push to main for a Dockerfile app, without a version.
 #
-# Builds the image ONCE into the runner's Docker engine (load, no push), runs the
-# caller's own image check against it, scans it, and only then pushes it as
-# main-<commit sha> and moves the `main` alias. The registry digest is the job's
-# output and the deployment identity; the tags are aliases. No version and no GitHub
-# Release: a later release retags a digest that already ran, it does not rebuild.
+# Two jobs. `build` builds the image ONCE into the runner's Docker engine (load, no
+# push), runs the caller's own image check against it, scans it, gates, and hands the
+# image over as a run artifact; it holds no write scope. `push` loads that artifact,
+# checks it is the image that was scanned, and only then logs in, pushes it as
+# main-<commit sha> and moves the `main` alias; it is the only job holding
+# `packages: write`, and it runs none of the caller's code (not the image check, not
+# the Dockerfile's build). The registry digest is the workflow's output and the
+# deployment identity; the tags are aliases. No version and no GitHub Release: a later
+# release retags a digest that already ran, it does not rebuild.
 #
 # The scan and the gate run unconditionally (the gate fails when the scan left no
-# report), and the login, the push and the alias come after them; the push sends only
-# the image ID that was scanned (tests/test_publish_order.py). The late login is defence
-# in depth: see the login step.
+# report), and nothing leaves the build job before them; the push sends only the image
+# ID that was scanned (tests/test_publish_order.py).
 #
 # Callers must grant exactly:
 #   permissions:
 #     contents: read
 #     packages: write
+#     id-token: write
+#     actions: write
 # No secrets.
 
 on:
@@ -62,10 +67,10 @@ on:
     outputs:
       image:
         description: Fully qualified image name, without tag or digest
-        value: ${{ jobs.publish.outputs.image }}
+        value: ${{ jobs.push.outputs.image }}
       digest:
         description: Registry digest (sha256:...) of the pushed image, the deployment identity
-        value: ${{ jobs.publish.outputs.digest }}
+        value: ${{ jobs.push.outputs.digest }}
 
 # Publications queue rather than cancel: killing one mid-push leaves a partial push.
 # GitHub drops a queued run when a newer one arrives. Runs queue in the order their
@@ -78,19 +83,22 @@ concurrency:
 permissions: {}
 
 jobs:
-  publish:
-    name: Build, check, scan and publish
+  # No registry login and no write scope. The caller's Dockerfile and image check run
+  # here, with nothing to push with. What this job hands to `push` is the image, as a
+  # run artifact, and the ID of the image that was scanned.
+  build:
+    name: Build, check and scan
     runs-on: ubuntu-latest
     timeout-minutes: ${{ inputs.timeout-minutes }}
     permissions:
       contents: read
-      packages: write   # push the image; the registry login comes after the gate
+      packages: read    # read-only: no write scope in this job
     env:
       IMAGE: ghcr.io/${{ github.repository_owner }}/${{ inputs.image-name }}
       TAG: main-${{ github.sha }}
     outputs:
-      image: ${{ steps.push.outputs.image }}
-      digest: ${{ steps.push.outputs.digest }}
+      image-id: ${{ steps.image-id.outputs.id }}
+      artifact-id: ${{ steps.handover.outputs.artifact-id }}
     steps:
       # The tags say `main`, and the image updater deploys what `main` names: a call
       # from any other ref would put unmerged code there.
@@ -111,10 +119,14 @@ jobs:
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       # Loaded into the local engine, not pushed: the check and the scan below see the
-      # exact image that the push step sends. The source label links the GHCR package
-      # to the calling repository, which is what lets its GITHUB_TOKEN push to it.
+      # exact image that the push job sends. The source label links the GHCR package
+      # to the calling repository, which is what lets its GITHUB_TOKEN push to it. Only
+      # this action reads the build-record variable: the build record it uploads as an
+      # artifact is kept 7 days, as the other artifacts are, not the 90-day default.
       - name: Build image
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        env:
+          DOCKER_BUILD_RECORD_RETENTION_DAYS: "7"
         with:
           context: ${{ inputs.context }}
           load: true
@@ -133,8 +145,8 @@ jobs:
           image-ref: ${{ env.IMAGE }}:${{ env.TAG }}
 
       # The app's own acceptance of its image (user, routes, headers). The path must
-      # resolve inside the app's checkout. It runs before the registry login (defence in
-      # depth only: see the login step).
+      # resolve inside the app's checkout. It runs in the build job, which has no
+      # registry credential for the script to find.
       - name: Run the image check
         id: image-check
         if: ${{ inputs.image-check != '' }}
@@ -143,8 +155,8 @@ jobs:
           script: ${{ inputs.image-check }}
           image-ref: ${{ env.IMAGE }}:${{ env.TAG }}
 
-      # The ID of the exact local image about to be scanned. The push step refuses to
-      # push if the tag names anything else by then.
+      # The ID of the exact local image about to be scanned. The push job refuses to
+      # log in, and then to push, if the image it loaded has any other ID.
       - name: Record the image ID
         id: image-id
         run: |
@@ -184,11 +196,67 @@ jobs:
           severity-cutoff: ${{ inputs.severity-cutoff }}
           exceptions-file: ${{ inputs.vulnerability-exceptions-file }}
 
-      # The registry credential is written only after the gate. Defence in depth, not
-      # isolation: the GITHUB_TOKEN with packages: write is granted to the whole job, and
-      # a process an earlier step left running (a container the image check started, for
-      # one) could read the credential once written. A separate push job would isolate
-      # it; that is a platform decision.
+      # The image leaves this job only after the gate. One archive of the image under
+      # its tag, compressed once here (the artifact itself is stored uncompressed), and
+      # named for the run and its attempt so that no other run can hand over this one's.
+      - name: Save the image
+        id: save
+        run: |
+          set -euo pipefail
+          docker save "$IMAGE:$TAG" | gzip > "$RUNNER_TEMP/image.tar.gz"
+
+      # Kept one day, and deleted by the push job once the image is published.
+      - name: Hand the image over to the push job
+        id: handover
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/image.tar.gz
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0
+
+  # The only job with a registry credential, and the only one that can sign (a later
+  # step). It runs none of the caller's code: no checkout, no Dockerfile, no image check.
+  push:
+    name: Push
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write   # push the image
+      id-token: write   # keyless signing of the pushed digest, in a later step
+      actions: write    # delete the hand-over artifact
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/${{ inputs.image-name }}
+      TAG: main-${{ github.sha }}
+    outputs:
+      image: ${{ steps.push.outputs.image }}
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - name: Download the image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/handover
+
+      # Nothing has touched the registry yet. The image that was scanned is the one
+      # that is pushed: its ID, recorded by the build job before the scan, must be the
+      # ID of what was loaded.
+      - name: Load the image and check it is the scanned one
+        id: load-image
+        env:
+          EXPECTED_ID: ${{ needs.build.outputs.image-id }}
+        run: |
+          set -euo pipefail
+          gunzip -c "$RUNNER_TEMP/handover/image.tar.gz" | docker load
+          loaded_id=$(docker image inspect --format '{{.Id}}' "$IMAGE:$TAG") || loaded_id=""
+          if [ -z "$EXPECTED_ID" ] || [ "$loaded_id" != "$EXPECTED_ID" ]; then
+            echo "::error title=Image changed in the hand-over::The loaded $IMAGE:$TAG is '${loaded_id:-missing}', not the scanned image '${EXPECTED_ID:-unrecorded}'. Refusing to log in or push bytes that were not scanned."
+            exit 1
+          fi
+
       - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -202,7 +270,7 @@ jobs:
       - name: Push main-<sha> and read its digest
         id: push
         env:
-          SCANNED_ID: ${{ steps.image-id.outputs.id }}
+          SCANNED_ID: ${{ needs.build.outputs.image-id }}
         run: |
           set -euo pipefail
           current_id=$(docker image inspect --format '{{.Id}}' "$IMAGE:$TAG") || current_id=""
@@ -241,4 +309,19 @@ jobs:
           if [ "$moved" != "$DIGEST" ]; then
             echo "::error title=main alias mismatch::$IMAGE:main resolves to '${moved:-nothing}', not the published $DIGEST."
             exit 1
+          fi
+
+      # The image is published: the hand-over artifact has done its work. A failed delete
+      # is a warning, not a failure: the artifact expires after one day anyway.
+      - name: Delete the hand-over artifact
+        id: delete-handover
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ needs.build.outputs.artifact-id }}
+        run: |
+          set -uo pipefail
+          if [ -z "$ARTIFACT_ID" ]; then
+            echo "::warning title=Hand-over artifact not deleted::The build job reported no artifact ID; the artifact expires after one day."
+          elif ! gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID"; then
+            echo "::warning title=Hand-over artifact not deleted::Deleting artifact $ARTIFACT_ID failed; it expires after one day."
           fi
