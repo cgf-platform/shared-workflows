@@ -20,7 +20,9 @@ name: service-publish
 # SHA and the time of publication; the image and the code stay private. A failure to sign
 # or to attest fails the publication, after three attempts, with `main` unmoved. What a
 # signature must say to be believed is the verify-signature action's policy: exact
-# identity, never a pattern.
+# identity, never a pattern. `main` also only moves forward: a publication that is behind
+# the commit `main` names (an older run finishing late, or re-run) leaves `main` alone and
+# still succeeds (the main-alias action).
 #
 # The scan and the gate run unconditionally (the gate fails when the scan left no
 # report), and nothing leaves the build job before them; the push sends only the image
@@ -382,7 +384,7 @@ jobs:
           attempt=1
           until cosign sign --yes "$IMAGE@$DIGEST"; do
             if [ "$attempt" -ge "$max_attempts" ]; then
-              echo "::error title=Signing failed::cosign could not sign $IMAGE@$DIGEST in $max_attempts attempts. main-<sha> is pushed but unsigned, and the main alias has not moved to it. Re-run the failed jobs."
+              echo "::error title=Signing failed::cosign could not sign $IMAGE@$DIGEST in $max_attempts attempts. main-<sha> is pushed but unsigned, and the main alias has not moved to it. Re-run the failed jobs to sign it: a re-run never moves main behind a newer publication."
               exit 1
             fi
             echo "::warning title=Signing retried::Attempt $attempt of $max_attempts failed; trying again in $((attempt * backoff_seconds)) seconds."
@@ -404,7 +406,7 @@ jobs:
           attempt=1
           until cosign attest --yes --type spdxjson --predicate "$RUNNER_TEMP/handover/sbom.spdx.json" "$IMAGE@$DIGEST"; do
             if [ "$attempt" -ge "$max_attempts" ]; then
-              echo "::error title=Attestation failed::cosign could not attest the SBOM of $IMAGE@$DIGEST in $max_attempts attempts. main-<sha> is pushed without an SBOM attestation, and the main alias has not moved to it. Re-run the failed jobs."
+              echo "::error title=Attestation failed::cosign could not attest the SBOM of $IMAGE@$DIGEST in $max_attempts attempts. main-<sha> is pushed without an SBOM attestation, and the main alias has not moved to it. Re-run the failed jobs to attest it: a re-run never moves main behind a newer publication."
               exit 1
             fi
             echo "::warning title=Attestation retried::Attempt $attempt of $max_attempts failed; trying again in $((attempt * backoff_seconds)) seconds."
@@ -412,12 +414,25 @@ jobs:
             attempt=$((attempt + 1))
           done
 
-      # The alias the image updater follows, and it deploys whatever `main` names: it moves
-      # only once main-<sha> is pushed, signed and its SBOM attested, so `main` never names
-      # an unsigned digest. Checked to resolve to that same digest: `main` names exactly
-      # what was scanned.
+      # The alias the image updater follows, and it deploys whatever `main` names, so `main`
+      # moves only forward. This run may be an older one finishing late, or re-run: the
+      # action reads the commit that `main` names and asks GitHub how this commit relates to
+      # it. On `behind` or `diverged` the image stays pushed and signed, `main` stays where it
+      # is, and the job still succeeds. Any error, from the registry or from GitHub, fails it.
+      - name: Decide whether the main alias moves
+        id: main-decision
+        uses: cgf-platform/shared-workflows/.github/actions/main-alias@v4.1.0
+        with:
+          image: ${{ env.IMAGE }}
+          github-token: ${{ github.token }}
+
+      # It moves only once main-<sha> is pushed, signed and its SBOM attested, so `main` never
+      # names an unsigned digest, and only when the decision above says this commit is not
+      # behind the one `main` names. Checked to resolve to that same digest: `main` names
+      # exactly what was scanned.
       - name: Move the main alias
         id: tag-main
+        if: ${{ steps.main-decision.outputs.move == 'true' }}
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
         run: |

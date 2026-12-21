@@ -23,6 +23,9 @@ tests. What is pinned here, on the parsed workflows, is:
   of the push job still finds it; the job's timeout covers the worst case of the retries;
 - the push job is the only job of the repository that can mint an OIDC token (`id-token:
   write`), which is what keyless signing needs;
+- `main` moves only forward: the main-alias action decides, after the signature and the
+  attestation and right before the alias, and the alias runs only when it says `move` (the
+  action's own behaviour is in test_main_alias.py);
 - the SBOM that is attested is the one the build job generated for the scanned image: it is
   kept as an artifact for 7 days, never deleted by the push job, and fetched there by ID.
 - the hand-over artifact is named for the run and its attempt, kept one day, and found by
@@ -82,6 +85,8 @@ HANDOVER_ID = "handover"
 LOAD_ID = "load-image"
 PUSH_ID = "push"
 MAIN_ALIAS_ID = "tag-main"
+MAIN_DECISION_ID = "main-decision"
+MAIN_ALIAS_ACTION = "cgf-platform/shared-workflows/.github/actions/main-alias@"
 DELETE_ID = "delete-handover"
 IMAGE_CHECK_ID = "image-check"
 SBOM_ID = "sbom"
@@ -93,6 +98,7 @@ RECORDED_IMAGE_ID = "${{ needs.build.outputs.image-id }}"
 RECORDED_ARTIFACT_ID = "${{ needs.build.outputs.artifact-id }}"
 RECORDED_SBOM_ARTIFACT_ID = "${{ needs.build.outputs.sbom-artifact-id }}"
 PUSHED_DIGEST = "${{ steps.push.outputs.digest }}"
+ALIAS_MOVES_WHEN = "${{ steps.main-decision.outputs.move == 'true' }}"
 BUILDER_DEFAULT = re.compile(
     r"paketobuildpacks/builder-noble-java-tiny(?::[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}"
 )
@@ -228,6 +234,10 @@ def is_push(step: dict) -> bool:
 
 def is_main_alias(step: dict) -> bool:
     return step.get("id") == MAIN_ALIAS_ID
+
+
+def is_main_decision(step: dict) -> bool:
+    return step.get("id") == MAIN_DECISION_ID and uses(step).startswith(MAIN_ALIAS_ACTION)
 
 
 def is_delete(step: dict) -> bool:
@@ -397,10 +407,11 @@ def push_steps_problems(steps: list[dict]) -> list[str]:
     login = single_index(steps, "registry login", is_login, problems)
     push = single_index(steps, f"`id: {PUSH_ID}`", is_push, problems)
     alias = single_index(steps, f"`id: {MAIN_ALIAS_ID}`", is_main_alias, problems)
+    decision = single_index(steps, f"main-alias decision `id: {MAIN_DECISION_ID}`", is_main_decision, problems)
     sign = single_index(steps, f"`id: {SIGN_ID}`", is_sign, problems)
     attest = single_index(steps, f"`id: {ATTEST_ID}`", is_attest, problems)
     delete = single_index(steps, f"`id: {DELETE_ID}`", is_delete, problems)
-    if None in (download, load, install, login, push, alias, sign, attest, delete):
+    if None in (download, load, install, login, push, alias, decision, sign, attest, delete):
         return problems
 
     writers = writers_in(steps)
@@ -420,6 +431,9 @@ def push_steps_problems(steps: list[dict]) -> list[str]:
             (push, attest, "the attestation is of a digest that is pushed"),
             (sign, alias, "`main` only names a digest that is signed: the image updater deploys it"),
             (attest, alias, "`main` only names a digest whose SBOM is attested: the image updater deploys it"),
+            (sign, decision, "the decision is taken once the digest is signed, as late as it can be"),
+            (attest, decision, "the decision is taken once the SBOM is attested, as late as it can be"),
+            (decision, alias, "the alias moves only on the decision's word"),
             (push, alias, "`main` only moves to a digest that is already pushed"),
             (alias, delete, "the hand-over is deleted only once the image is published"),
         ),
@@ -429,7 +443,19 @@ def push_steps_problems(steps: list[dict]) -> list[str]:
             f"'{label(steps[delete])}' must be the last step: a re-run of the push job after "
             "a failure needs the hand-over artifact until everything has succeeded"
         )
-    problems += not_stopping(steps, (download, load, install, login, push, alias, sign, attest))
+    problems += not_stopping(steps, (download, load, install, login, push, decision, alias, sign, attest))
+    # A skipped decision leaves the alias with no word to wait for: it must always run and
+    # always stop the job when it fails, and the alias must wait for it.
+    if "if" in steps[decision]:
+        problems.append(
+            f"'{label(steps[decision])}' has an `if:`; the alias must never move without its decision"
+        )
+    if str(steps[alias].get("if", "")).strip() != ALIAS_MOVES_WHEN:
+        problems.append(
+            f"'{label(steps[alias])}' must run only when the decision says so: "
+            f"`if: {ALIAS_MOVES_WHEN}`, so that `main` never moves behind a newer publication "
+            f"(if: {steps[alias].get('if')!r})"
+        )
     # A skipped step does not fail the job: a condition on either of these publishes an
     # image that nothing signed, and the release would only find out later.
     for index in (sign, attest):
@@ -467,8 +493,9 @@ def order_violations(workflow: dict) -> list[str]:
     `continue-on-error` from the scan to the hand-over; in the push job, the steps that must
     exist once each, their order, the registry writes, `continue-on-error`, the loaded-image
     guard (see LOAD_GUARD_PARTS), the push's image-ID guard (see GUARD_PARTS), status
-    functions in the `if:` of the push and the alias, and any `if:` on the signature and the
-    attestation. An empty list means none was found.
+    functions in the `if:` of the push and the alias, any `if:` on the signature, the
+    attestation and the main-alias decision, and the alias waiting for that decision. An
+    empty list means none was found.
     """
     jobs = workflow.get("jobs") if isinstance(workflow, dict) else None
     if not isinstance(jobs, dict) or set(jobs) != {BUILD_JOB, PUSH_JOB}:
@@ -885,6 +912,76 @@ class SigningTest(unittest.TestCase):
                 self.assertIn('--predicate "$RUNNER_TEMP/handover/sbom.spdx.json"', attest)
                 self.assertNotIn("sbom", delete.lower())
                 self.assertNotIn("sbom", json.dumps(steps[index_of(steps, is_delete)]["env"]).lower())
+
+
+class MainAliasTest(unittest.TestCase):
+    """`main` never moves behind a newer publication: the decision of the main-alias action."""
+
+    OWN_ACTION_REF = re.compile(
+        r"^cgf-platform/shared-workflows/\.github/actions/main-alias@v\d+\.\d+\.\d+$"
+    )
+
+    def test_the_alias_moves_only_when_the_decision_says_so(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            with self.subTest(name):
+                steps = steps_of(read(name), PUSH_JOB)
+                decision = steps[index_of(steps, is_main_decision)]
+                alias = steps[index_of(steps, is_main_alias)]
+
+                self.assertRegex(uses(decision), self.OWN_ACTION_REF)
+                self.assertEqual(
+                    {"image": "${{ env.IMAGE }}", "github-token": "${{ github.token }}"},
+                    decision["with"],
+                )
+                self.assertEqual(ALIAS_MOVES_WHEN, alias["if"].strip())
+                self.assertNotIn("if", decision)
+                self.assertFalse(is_set(decision.get("continue-on-error")))
+
+    def test_the_decision_is_taken_after_the_signature_and_the_attestation_and_right_before_the_alias(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            with self.subTest(name):
+                steps = steps_of(read(name), PUSH_JOB)
+                decision = index_of(steps, is_main_decision)
+
+                self.assertLess(index_of(steps, is_sign), decision)
+                self.assertLess(index_of(steps, is_attest), decision)
+                self.assertEqual(decision + 1, index_of(steps, is_main_alias))
+
+    def test_a_skipped_alias_still_lets_the_handover_be_deleted_last(self) -> None:
+        # A skipped step counts as a success for the steps after it, so the job ends green and
+        # the artifact is deleted, when main stays on a newer commit.
+        for name in PUBLISH_WORKFLOWS:
+            with self.subTest(name):
+                steps = steps_of(read(name), PUSH_JOB)
+
+                self.assertNotIn("if", steps[index_of(steps, is_delete)])
+                self.assertEqual(len(steps) - 1, index_of(steps, is_delete))
+
+    def test_the_alias_step_itself_still_checks_what_main_resolves_to(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            with self.subTest(name):
+                steps = steps_of(read(name), PUSH_JOB)
+                alias = steps[index_of(steps, is_main_alias)]
+                script = shell_code(alias["run"])
+
+                self.assertEqual(PUSHED_DIGEST, alias["env"]["DIGEST"])
+                self.assertIn('docker tag "$IMAGE:$TAG" "$IMAGE:main"', script)
+                self.assertIn('docker push "$IMAGE:main"', script)
+                self.assertRegex(script, r'"\$moved" != "\$DIGEST"')
+
+    def test_the_failure_messages_say_a_rerun_never_moves_main_behind_a_newer_publication(self) -> None:
+        # The annotation tells the reader to re-run the failed jobs; it must not suggest that
+        # the re-run puts `main` back on an older commit. No backtick: the text is a shell string.
+        for name in PUBLISH_WORKFLOWS:
+            for step_id in (SIGN_ID, ATTEST_ID):
+                with self.subTest(workflow=name, step=step_id):
+                    steps = steps_of(read(name), PUSH_JOB)
+                    script = steps[index_of(steps, lambda s: s.get("id") == step_id)]["run"]
+                    error = next(line for line in script.splitlines() if "::error" in line)
+
+                    self.assertRegex(error, r"Re-run the failed jobs")
+                    self.assertRegex(error, r"a re-run never moves main behind a newer publication")
+                    self.assertNotIn("`", error)
 
 
 class PushJobScriptsTest(unittest.TestCase):
@@ -1354,6 +1451,56 @@ class OrderCheckCatchesMistakesTest(unittest.TestCase):
                 self.assert_caught(
                     with_step_before(read(name), is_push, sneaky),
                     "only the push, then the main alias",
+                )
+
+    def test_alias_that_moves_without_its_decision_is_caught(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            for case, condition in (
+                ("no condition", None),
+                ("another condition", "${{ steps.main-decision.outputs.move != 'false' }}"),
+                ("always", "${{ always() }}"),
+                ("the wrong step", "${{ steps.push.outputs.move == 'true' }}"),
+            ):
+                with self.subTest(workflow=name, case=case):
+                    workflow = read(name)
+                    alias = steps_of(workflow, PUSH_JOB)[index_of(steps_of(workflow, PUSH_JOB), is_main_alias)]
+                    if condition is None:
+                        alias.pop("if", None)
+                    else:
+                        alias["if"] = condition
+
+                    self.assert_caught(workflow, "must run only when the decision says so")
+
+    def test_a_decision_that_is_missing_or_after_the_alias_is_caught(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            with self.subTest(workflow=name, case="missing"):
+                self.assert_caught(
+                    without(read(name), is_main_decision), "expected exactly one main-alias decision"
+                )
+            with self.subTest(workflow=name, case="after the alias"):
+                self.assert_caught(
+                    swapped(read(name), is_main_decision, is_main_alias), "the alias moves only on the decision's word"
+                )
+
+    def test_a_decision_taken_before_the_signature_or_the_attestation_is_caught(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            for target, predicate in (("sign", is_sign), ("attest", is_attest)):
+                with self.subTest(workflow=name, step=target):
+                    self.assert_caught(
+                        swapped(read(name), is_main_decision, predicate), "the decision is taken once"
+                    )
+
+    def test_a_decision_that_can_be_skipped_or_whose_failure_is_ignored_is_caught(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            with self.subTest(workflow=name, case="if"):
+                self.assert_caught(
+                    with_key(read(name), is_main_decision, "if", "${{ github.event_name == 'push' }}"),
+                    "the alias must never move without its decision",
+                )
+            with self.subTest(workflow=name, case="continue-on-error"):
+                self.assert_caught(
+                    with_key(read(name), is_main_decision, "continue-on-error", True),
+                    "its failure must stop the job",
                 )
 
     def test_alias_moved_before_the_signature_or_the_attestation_is_caught(self) -> None:

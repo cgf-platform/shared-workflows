@@ -1,0 +1,41 @@
+name: Main alias
+description: >-
+  Decides whether the `main` alias of an image may move to the commit that was just published,
+  so that a publication that finishes late, or is re-run, never puts `main` back on an older
+  commit than the one it names. Reads the commit that `<image>:main` names from its revision
+  label and asks GitHub how the published commit relates to it: `main` moves when the commit is
+  ahead of it or the same, and stays, with a notice and no failure, when it is behind or has
+  diverged. With no `main` yet, or one that names no commit, `main` moves. Any error fails the
+  step. It moves nothing itself: the workflow moves the alias when `move` is `true`.
+
+inputs:
+  image:
+    description: The image without tag or digest, `ghcr.io/<owner>/<name>`, logged in to for reading
+    required: true
+  github-token:
+    description: >-
+      The job's GITHUB_TOKEN, with `contents: read`. The commit published and the repository
+      are the run's own, never inputs.
+    required: true
+
+outputs:
+  move:
+    description: "`true` when `main` may move to the commit that was published, `false` when it stays"
+    value: ${{ steps.decide.outputs.move }}
+
+runs:
+  using: composite
+  steps:
+    # `gh api` with a path alone is a GET, and `docker buildx imagetools inspect` reads: nothing
+    # here writes. The revision label and the commit are checked to be full SHAs before they
+    # reach a URL (alias.py).
+    - name: Decide whether main moves
+      id: decide
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        python3 -I "$ACTION_PATH/alias.py"
