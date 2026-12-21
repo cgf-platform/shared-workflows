@@ -11,7 +11,12 @@ passes. What is pinned here:
   repository that is not `cgf-dsi/<name>` or `cgf-studio/<name>` (wildcards included), a
   workflow that does not publish, a major whose publish workflows do not sign;
 - the action runs `cosign verify` and `cosign verify-attestation --type spdxjson` with those
-  flags, each flag its own argument, and a refused input stops it before cosign runs;
+  flags, each flag its own argument, and a refused input stops it before cosign runs; what
+  the policy writes to stderr is for the error message only and never becomes a cosign
+  argument;
+- with `sbom-output` set, the action writes the SPDX document of the verified attestation
+  there, only once both verifications passed, and never logs the attestation (tests/test_sbom.py
+  has the reader's own);
 - cosign is installed from one pinned installer at one pinned version in the publish workflows
   and in the action, and the identity text lives in policy.py alone.
 The cosign calls are faked: what runs for real is the policy, its command line and the action's
@@ -26,6 +31,7 @@ Run from the repo root:  python3 -m unittest discover -s tests -v
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import re
 import stat
@@ -35,6 +41,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import test_sbom as sbom_tests
 from yaml_helpers import REPO_ROOT, WORKFLOWS, read_repo_text, read_repo_yaml
 
 ACTION_DIR = REPO_ROOT / ".github/actions/verify-signature"
@@ -341,29 +348,36 @@ class ActionTest(unittest.TestCase):
         return found[0]
 
     def run_verify(
-        self, cosign: str = "exit 0\n", **env: str
+        self,
+        cosign: str = "exit 0\n",
+        attestation_output: str = "SBOM-PAYLOAD-THAT-MUST-NOT-BE-LOGGED\n",
+        action_path: Path = ACTION_DIR,
+        **env: str,
     ) -> tuple[subprocess.CompletedProcess, list[list[str]]]:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             bin_dir = tmp_path / "bin"
             bin_dir.mkdir()
             calls = tmp_path / "calls"
+            printed = tmp_path / "attestation-output"
+            printed.write_text(attestation_output, encoding="utf-8")
             fake = bin_dir / "cosign"
             fake.write_text(
                 "#!/bin/sh\n"
                 f'for argument in "$@"; do printf "%s\\t" "$argument" >> {calls}; done\n'
                 f'printf "\\n" >> {calls}\n'
-                'case "$1" in verify-attestation) echo SBOM-PAYLOAD-THAT-MUST-NOT-BE-LOGGED;; esac\n'
+                f'case "$1" in verify-attestation) cat {printed};; esac\n'
                 + cosign
             )
             fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
             full_env = {
                 "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
-                "ACTION_PATH": str(ACTION_DIR),
+                "ACTION_PATH": str(action_path),
                 "IMAGE": IMAGE,
                 "REPOSITORY": REPOSITORY,
                 "PUBLISH_WORKFLOW": SERVICE_PUBLISH,
                 "MAJOR": "5",
+                "SBOM_OUTPUT": "",
                 **env,
             }
             done = subprocess.run(
@@ -373,14 +387,16 @@ class ActionTest(unittest.TestCase):
             lines = calls.read_text().splitlines() if calls.exists() else []
         return done, [line.rstrip("\t").split("\t") for line in lines]
 
-    def test_the_inputs_are_the_four_the_policy_takes(self) -> None:
+    def test_the_inputs_are_the_four_the_policy_takes_and_the_optional_sbom_output(self) -> None:
         inputs = read_repo_yaml(ACTION)["inputs"]
 
-        self.assertEqual({"image", "repository", "publish-workflow", "major"}, set(inputs))
+        self.assertEqual({"image", "repository", "publish-workflow", "major", "sbom-output"}, set(inputs))
         for required in ("image", "repository", "publish-workflow"):
             self.assertIs(True, inputs[required]["required"])
             self.assertNotIn("default", inputs[required])
         self.assertEqual("5", str(inputs["major"]["default"]))
+        self.assertIs(False, inputs["sbom-output"]["required"])
+        self.assertEqual("", inputs["sbom-output"]["default"])
 
     def test_the_step_takes_its_inputs_from_the_environment_not_from_the_script_text(self) -> None:
         step = self.verify_step()
@@ -392,6 +408,7 @@ class ActionTest(unittest.TestCase):
                 "REPOSITORY": "${{ inputs.repository }}",
                 "PUBLISH_WORKFLOW": "${{ inputs.publish-workflow }}",
                 "MAJOR": "${{ inputs.major }}",
+                "SBOM_OUTPUT": "${{ inputs.sbom-output }}",
                 "ACTION_PATH": "${{ github.action_path }}",
             },
             step["env"],
@@ -453,6 +470,138 @@ class ActionTest(unittest.TestCase):
 
         self.assertNotEqual(0, done.returncode)
         self.assertEqual(["verify", "verify-attestation"], [call[0] for call in calls])
+
+    def fake_action_dir(self, policy_source: str) -> Path:
+        """A copy of the action whose policy.py is `policy_source`; removed with the test."""
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        action_dir = Path(directory.name)
+        (action_dir / "policy.py").write_text(policy_source, encoding="utf-8")
+        (action_dir / "sbom.py").write_text((ACTION_DIR / "sbom.py").read_text(encoding="utf-8"), encoding="utf-8")
+        return action_dir
+
+    def test_what_the_policy_writes_to_stderr_is_never_a_cosign_argument(self) -> None:
+        # A policy that succeeds may still talk on stderr (a deprecation warning, a debug line).
+        policy = (
+            "import sys\n"
+            "print('a warning that must not reach cosign', file=sys.stderr)\n"
+            "print('--certificate-oidc-issuer=https://issuer.example')\n"
+        )
+
+        done, calls = self.run_verify(action_path=self.fake_action_dir(policy))
+
+        self.assertEqual(0, done.returncode, done.stderr)
+        self.assertEqual(
+            [
+                ["verify", "--certificate-oidc-issuer=https://issuer.example", IMAGE],
+                ["verify-attestation", "--type", "spdxjson", "--certificate-oidc-issuer=https://issuer.example", IMAGE],
+            ],
+            calls,
+        )
+        self.assertNotIn("a warning that must not reach cosign", done.stdout)
+
+    def test_a_refusal_is_reported_from_the_policys_stderr_alone(self) -> None:
+        policy = (
+            "import sys\n"
+            "print('flags that must not be reported')\n"
+            "print('the policy refused this input', file=sys.stderr)\n"
+            "sys.exit(1)\n"
+        )
+
+        done, calls = self.run_verify(action_path=self.fake_action_dir(policy))
+
+        self.assertNotEqual(0, done.returncode)
+        self.assertEqual([], calls)
+        self.assertRegex(done.stdout, r"::error title=Signature policy::the policy refused this input\s*$")
+        self.assertNotIn("flags that must not be reported", done.stdout)
+
+    def run_with_sbom(self, attestation_output: str, cosign: str = "exit 0\n", sbom_name: str = "sbom.spdx.json"):
+        """Run the step with `sbom-output` set; return the result, the cosign calls and the file's text."""
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / sbom_name
+            done, calls = self.run_verify(
+                cosign=cosign, attestation_output=attestation_output, SBOM_OUTPUT=str(target)
+            )
+            written = target.read_text(encoding="utf-8") if target.exists() else None
+        return done, calls, written
+
+    def test_without_sbom_output_nothing_is_written_and_the_attestation_is_dropped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            done, _ = self.run_verify(attestation_output=sbom_tests.attestation() + "\n", TMPDIR=tmp)
+
+            leftovers = sorted(path.name for path in Path(tmp).iterdir())
+
+        self.assertEqual(0, done.returncode, done.stderr)
+        self.assertEqual("", done.stdout)
+        self.assertEqual([], leftovers)
+
+    def test_with_sbom_output_the_spdx_document_of_the_verified_attestation_is_written(self) -> None:
+        done, calls, written = self.run_with_sbom(sbom_tests.attestation() + "\n")
+
+        self.assertEqual(0, done.returncode, done.stdout + done.stderr)
+        self.assertEqual(["verify", "verify-attestation"], [call[0] for call in calls])
+        self.assertEqual(sbom_tests.DOCUMENT, json.loads(written))
+
+    def test_the_sbom_comes_from_the_attestation_the_policys_flags_verified(self) -> None:
+        # One verify-attestation call, with the policy's flags, whose output is what is read.
+        _, calls, _ = self.run_with_sbom(sbom_tests.attestation())
+
+        self.assertEqual(
+            [["verify", *args(), IMAGE], ["verify-attestation", "--type", "spdxjson", *args(), IMAGE]], calls
+        )
+
+    def test_the_attestation_is_not_logged_when_the_sbom_is_written(self) -> None:
+        done, _, _ = self.run_with_sbom(sbom_tests.attestation() + "\n")
+
+        self.assertNotIn(sbom_tests.DOCUMENT["name"], done.stdout + done.stderr)
+        self.assertNotIn("payload", done.stdout + done.stderr)
+
+    def test_the_sbom_is_not_written_when_the_signature_does_not_verify(self) -> None:
+        done, calls, written = self.run_with_sbom(
+            sbom_tests.attestation(), cosign='[ "$1" = verify ] && exit 1\nexit 0\n'
+        )
+
+        self.assertNotEqual(0, done.returncode)
+        self.assertEqual(["verify"], [call[0] for call in calls])
+        self.assertIsNone(written)
+
+    def test_the_sbom_is_not_written_when_the_attestation_does_not_verify(self) -> None:
+        # cosign prints nothing it verified and exits non-zero; whatever it did print is not used.
+        done, _, written = self.run_with_sbom(
+            sbom_tests.attestation(), cosign='[ "$1" = verify-attestation ] && exit 1\nexit 0\n'
+        )
+
+        self.assertNotEqual(0, done.returncode)
+        self.assertIsNone(written)
+
+    def test_an_attestation_without_an_spdx_document_fails_the_step_and_writes_nothing(self) -> None:
+        done, _, written = self.run_with_sbom("verification passed, nothing to print\n")
+
+        self.assertNotEqual(0, done.returncode)
+        self.assertRegex(done.stdout, r"::error title=SBOM attestation::")
+        self.assertIsNone(written)
+
+    def test_a_sbom_output_that_cannot_be_written_fails_the_step(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            done, _ = self.run_verify(
+                attestation_output=sbom_tests.attestation(),
+                SBOM_OUTPUT=str(Path(tmp) / "missing" / "sbom.spdx.json"),
+            )
+
+        self.assertNotEqual(0, done.returncode)
+        self.assertRegex(done.stdout, r"::error title=SBOM attestation::")
+
+    def test_a_refused_input_writes_no_sbom(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "sbom.spdx.json"
+
+            done, calls = self.run_verify(
+                attestation_output=sbom_tests.attestation(), SBOM_OUTPUT=str(target), MAJOR="4"
+            )
+
+            self.assertNotEqual(0, done.returncode)
+            self.assertEqual([], calls)
+            self.assertFalse(target.exists())
 
     def test_the_flags_reach_cosign_as_an_array_never_as_a_word_split_string(self) -> None:
         script = self.verify_step()["run"]

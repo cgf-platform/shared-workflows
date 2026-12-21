@@ -5,9 +5,10 @@ description: >-
   major, run for the given repository on a push to main. The identity is exact and lives in
   policy.py beside this action, with its tests, so that no product writes its own. Fails
   when the digest has no such signature or attestation, or when an input is refused (a tag
-  instead of a digest, a wildcard repository, a workflow that does not publish). The caller
-  logs in to ghcr.io first, with a token that can read the package; this action takes no
-  credential.
+  instead of a digest, a wildcard repository, a workflow that does not publish). With
+  `sbom-output` it also writes the SPDX document of the verified attestation to that path, for
+  a release to attach. The caller logs in to ghcr.io first, with a token that can read the
+  package; this action takes no credential.
 
 inputs:
   image:
@@ -23,6 +24,13 @@ inputs:
     description: The major version of the platform workflows that signed it
     required: false
     default: "5"
+  sbom-output:
+    description: >-
+      Path of a file to write the SPDX document of the verified SBOM attestation to, as JSON.
+      Written only once the signature and the attestation both verified. Empty (default)
+      writes nothing. The directory must exist.
+    required: false
+    default: ""
 
 runs:
   using: composite
@@ -35,11 +43,14 @@ runs:
         # renovate: datasource=github-releases depName=sigstore/cosign
         cosign-release: v3.1.7
 
-    # The policy prints one flag per line. They are read into an array and passed to cosign
-    # as separate, quoted arguments, never through word splitting. Its stderr is merged so
-    # that a refusal reaches the error annotation; on success it writes nothing there.
-    # verify-attestation prints the attestation, which is the whole SBOM, so its stdout is
-    # dropped; its verdict is the exit status, and cosign's summary goes to stderr.
+    # The policy prints one flag per line on stdout. They are read into an array and passed to
+    # cosign as separate, quoted arguments, never through word splitting. Its stderr is kept
+    # apart, for the error annotation of a refusal alone: a warning that a successful policy
+    # writes there must never become a cosign argument.
+    # verify-attestation prints the verified attestations, which hold the whole SBOM: they are
+    # dropped, or, with sbom-output, read by sbom.py, which writes the SPDX document only once
+    # both verifications passed. The attestation is never logged; its verdict is the exit
+    # status, and cosign's summary goes to stderr.
     - name: Verify the signature and the SBOM attestation
       id: verify
       shell: bash
@@ -48,16 +59,25 @@ runs:
         REPOSITORY: ${{ inputs.repository }}
         PUBLISH_WORKFLOW: ${{ inputs.publish-workflow }}
         MAJOR: ${{ inputs.major }}
+        SBOM_OUTPUT: ${{ inputs.sbom-output }}
         ACTION_PATH: ${{ github.action_path }}
       run: |
         set -euo pipefail
-        if ! policy_output=$(python3 -I "$ACTION_PATH/policy.py" 2>&1); then
-          echo "::error title=Signature policy::$policy_output"
+        policy_errors=$(mktemp)
+        attestations=$(mktemp)
+        trap 'rm -f "$policy_errors" "$attestations"' EXIT
+        if ! flag_lines=$(python3 -I "$ACTION_PATH/policy.py" 2>"$policy_errors"); then
+          echo "::error title=Signature policy::$(cat "$policy_errors")"
           exit 1
         fi
         flags=()
         while IFS= read -r flag; do
           flags+=("$flag")
-        done <<< "$policy_output"
+        done <<< "$flag_lines"
         cosign verify "${flags[@]}" "$IMAGE"
-        cosign verify-attestation --type spdxjson "${flags[@]}" "$IMAGE" > /dev/null
+        if [ -z "$SBOM_OUTPUT" ]; then
+          cosign verify-attestation --type spdxjson "${flags[@]}" "$IMAGE" > /dev/null
+        else
+          cosign verify-attestation --type spdxjson "${flags[@]}" "$IMAGE" > "$attestations"
+          ATTESTATIONS_FILE="$attestations" python3 -I "$ACTION_PATH/sbom.py"
+        fi
