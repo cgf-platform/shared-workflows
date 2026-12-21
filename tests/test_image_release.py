@@ -361,6 +361,29 @@ class OrderTest(unittest.TestCase):
             "${{ needs.check.outputs.sbom-artifact-id }}", steps(RELEASE)[download]["with"]["artifact-ids"]
         )
 
+    def test_the_sbom_is_checked_before_the_registry_tag_is_copied(self) -> None:
+        # The copy cannot be undone, so nothing that can still fail locally may come after it:
+        # the downloaded file must be an SPDX document before the first write.
+        check = position(RELEASE, "sbom-check")
+        names = [uses(s) for s in steps(RELEASE)]
+        download = next(i for i, name in enumerate(names) if name.startswith("actions/download-artifact@"))
+
+        self.assertLess(download, check)
+        self.assertLess(check, position(RELEASE, "tag-free"))
+        self.assertLess(check, position(RELEASE, "tag-image"))
+        self.assertLess(check, position(RELEASE, "github-release"))
+        self.assertNotIn("if", step(RELEASE, "sbom-check"))
+        self.assertNotIn("continue-on-error", step(RELEASE, "sbom-check"))
+        self.assertFalse(writes_to_registry(step(RELEASE, "sbom-check")))
+
+    def test_the_sbom_check_reads_the_file_that_the_release_will_attach(self) -> None:
+        check = shell_code(step(RELEASE, "sbom-check")["run"])
+        cut = shell_code(step(RELEASE, "github-release")["run"])
+
+        self.assertIn('"$RUNNER_TEMP/sbom/sbom.spdx.json"', check)
+        self.assertIn('"$RUNNER_TEMP/sbom/sbom.spdx.json"', cut)
+        self.assertIn("""jq -e '(.spdxVersion // "") | startswith("SPDX-")'""", check)
+
     def test_the_sbom_artifact_is_kept_seven_days_and_named_for_the_run_and_its_attempt(self) -> None:
         keep = step(CHECK, "sbom")["with"]
 
@@ -697,6 +720,42 @@ class ScriptTest(unittest.TestCase):
                 self.assertRegex(done.stdout, r"::error title=Bad exceptions path::")
                 self.assertEqual([], calls["gh"])
                 self.assertEqual({}, self.outputs(tmp))
+
+    # -- the SBOM, before anything is written ---------------------------------------------------
+
+    def check_sbom(self, content: str | None):
+        files = {} if content is None else {"sbom/sbom.spdx.json": content}
+        return self.run_step(RELEASE, "sbom-check", files=files)
+
+    def test_an_spdx_document_goes_on(self) -> None:
+        for version in ("SPDX-2.2", "SPDX-2.3", "SPDX-3.0"):
+            with self.subTest(version):
+                done, _, _ = self.check_sbom(json.dumps({"spdxVersion": version, "packages": []}))
+
+                self.assertEqual(0, done.returncode, done.stdout + done.stderr)
+                self.assertNotIn("::error", done.stdout)
+
+    def test_a_missing_empty_or_foreign_sbom_stops_the_job_with_an_error_before_anything_is_written(self) -> None:
+        cases = {
+            "missing": None,
+            "empty": "",
+            "not JSON": "this is not json",
+            "an empty object": "{}",
+            "no spdxVersion": '{"packages": []}',
+            "a null spdxVersion": '{"spdxVersion": null}',
+            "a CycloneDX document": '{"bomFormat": "CycloneDX", "specVersion": "1.5"}',
+            "another version prefix": '{"spdxVersion": "XSPDX-2.3"}',
+            "a lower-case prefix": '{"spdxVersion": "spdx-2.3"}',
+            "a version that is not text": '{"spdxVersion": 2.3}',
+            "a list": '[{"spdxVersion": "SPDX-2.3"}]',
+            "a string": '"SPDX-2.3"',
+        }
+        for case, content in cases.items():
+            with self.subTest(case):
+                done, _, _ = self.check_sbom(content)
+
+                self.assertEqual(1, done.returncode, done.stdout + done.stderr)
+                self.assertRegex(done.stdout, r"::error title=[^:]*::[^\n]*SBOM")
 
     # -- the tag copy ---------------------------------------------------------------------------
 

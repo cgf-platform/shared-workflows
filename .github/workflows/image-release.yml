@@ -315,12 +315,25 @@ jobs:
       digest: ${{ needs.check.outputs.digest }}
       tag: ${{ needs.check.outputs.tag }}
     steps:
-      # Before the first write: a release that cannot attach its SBOM is not started.
+      # Before the first write: a release that cannot get its SBOM is not started.
       - name: Download the SBOM
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.check.outputs.sbom-artifact-id }}
           path: ${{ runner.temp }}/sbom
+
+      # The tag copy below cannot be undone, so the last thing that can still fail locally is
+      # checked before it: the download put a file where the release will read it, and the file
+      # is an SPDX document, not an empty or foreign one. A release that cannot attach its SBOM
+      # is not started, and nothing has been tagged or created when it stops here.
+      - name: Check the SBOM before anything is written
+        id: sbom-check
+        run: |
+          set -euo pipefail
+          if ! jq -e '(.spdxVersion // "") | startswith("SPDX-")' "$RUNNER_TEMP/sbom/sbom.spdx.json" > /dev/null; then
+            echo "::error title=SBOM unusable::The SBOM of the check job is missing, empty or not an SPDX document. Nothing has been tagged or released yet: run the release again."
+            exit 1
+          fi
 
       - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
