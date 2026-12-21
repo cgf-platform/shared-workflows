@@ -112,7 +112,7 @@ jobs:
 
 A Dockerfile app calls `docker-publish.yml` the same way, with no secrets, and may pass
 `image-check: scripts/verify-image.sh`. Both build the image once, scan it, and only
-then push it as `main-<sha>` and move the `main` alias. They expose `image` and
+then push it as `main-<sha>`, sign it and move the `main` alias. They expose `image` and
 `digest`; consume the digest. They refuse to run from any ref but `refs/heads/main`.
 
 The caller grants all four permissions above, as the ceiling of the called workflow's
@@ -127,7 +127,7 @@ records the image ID. It also generates the SBOM of that image (SPDX JSON), keep
 the artifact `sbom-<image-name>.spdx.json` for 7 days, and reports its ID. `push` holds
 the write scopes and no secret of the caller, and runs none of the caller's code: it
 loads the artifact, refuses to log in unless the loaded image has the recorded ID,
-pushes, moves `main`, signs the pushed digest, attests the SBOM to it, and deletes the
+pushes, signs the pushed digest, attests the SBOM to it, moves `main`, and deletes the
 image's artifact (not the SBOM's). What is isolated is the registry credential: nothing
 the caller's code starts can read it, because it exists only in a job that code never runs
 in. The build job still decides what is scanned; the ID check catches an archive that is
@@ -139,10 +139,12 @@ token buys a short-lived certificate from Sigstore's public Fulcio. The cost is 
 permanent: each signature and each attestation is an entry in Sigstore's public
 transparency log (Rekor), carrying the organisation and repository names, the workflow
 path, the branch, the commit SHA and the time of publication. The images and the code stay
-private. Signing runs after the push and the `main` alias, three attempts each; a failure
-fails the job (the image is already published, unsigned; "Re-run failed jobs" signs it),
-and verification refuses an unsigned image. What a signature does not prove is that
-the code is good: review, `main-guard` and SHA pinning stay in place.
+private. Signing runs after the push and before `main` moves, three attempts each, so
+`main`, which the image updater deploys, only ever names a signed digest. A failure fails
+the job with `main` still on the previous image (`main-<sha>` is pushed, unsigned;
+"Re-run failed jobs" signs it and moves `main`), and verification refuses an unsigned
+image. What a signature does not prove is that the code is good: review, `main-guard` and
+SHA pinning stay in place.
 
 To check a digest, call the `verify-signature` action with the digest, the repository that
 published it (`cgf-dsi/<name>` or `cgf-studio/<name>`), the publish workflow
@@ -437,8 +439,8 @@ login or a registry write it recognises (listed in the test) or more than read
 permissions, if the push job writes to the registry other than by the push and then the
 `main` alias, if the ID record, the scan, the gate and the hand-over leave that order, if
 the scan or the gate carries an `if:`, if the load stops checking the recorded ID before
-the login, or if a step from the scan to the `main` alias could fail without stopping the
-job.
+the login, if `main` could move before the digest is signed and its SBOM attested, or if
+a step from the scan to the `main` alias could fail without stopping the job.
 `docker-release` predates this rule and pushes without a scan; see the
 [changelog](CHANGELOG.md).
 

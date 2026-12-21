@@ -67,6 +67,9 @@ IDENTITY_FLAGS = {
 INSTALLER = re.compile(r"sigstore/cosign-installer@([0-9a-f]{40}) # (v\d+\.\d+\.\d+)")
 COSIGN_RELEASE = re.compile(r"cosign-release:\s*(v\d+\.\d+\.\d+)\s*$", re.MULTILINE)
 IDENTITY_TEXT = "@refs/tags/v"
+# The line above each `cosign-release` value, for the Renovate rule that bumps it (the same
+# pattern as the builder digest of service-publish).
+COSIGN_RENOVATE_HINT = "# renovate: datasource=github-releases depName=sigstore/cosign"
 
 
 def flags_of(arguments: list[str]) -> dict[str, str]:
@@ -487,6 +490,15 @@ class PinsTest(unittest.TestCase):
                 releases.update(found)
 
         self.assertEqual(1, len(releases), f"cosign is pinned at different versions: {releases}")
+
+    def test_each_cosign_release_carries_the_hint_renovate_reads(self) -> None:
+        for name, text in self.sources().items():
+            with self.subTest(name):
+                lines = text.splitlines()
+                pinned = [i for i, line in enumerate(lines) if line.strip().startswith("cosign-release:")]
+
+                self.assertEqual(1, len(pinned))
+                self.assertEqual(COSIGN_RENOVATE_HINT, lines[pinned[0] - 1].strip())
 
     def test_the_identity_text_lives_in_the_policy_alone(self) -> None:
         for name, text in self.sources().items():

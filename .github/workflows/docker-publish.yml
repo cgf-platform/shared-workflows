@@ -5,21 +5,23 @@ name: docker-publish
 # Two jobs. `build` builds the image ONCE into the runner's Docker engine (load, no
 # push), runs the caller's own image check against it, scans it, gates, and hands the
 # image over as a run artifact; it holds no write scope. `push` loads that artifact,
-# checks it is the image that was scanned, and only then logs in, pushes it as
-# main-<commit sha> and moves the `main` alias; it is the only job holding
-# `packages: write`, and it runs none of the caller's code (not the image check, not
-# the Dockerfile's build). The registry digest is the workflow's output and the
-# deployment identity; the tags are aliases. No version and no GitHub Release: a later
-# release retags a digest that already ran, it does not rebuild.
+# checks it is the image that was scanned, and only then logs in and pushes it as
+# main-<commit sha>, then signs it and moves the `main` alias; it is the only job holding
+# `packages: write`, and it runs none of the caller's code (not the image check, not the
+# Dockerfile's build). The registry digest is the workflow's output and the deployment
+# identity; the tags are aliases. No version and no GitHub Release: a later release
+# retags a digest that already ran, it does not rebuild.
 #
-# Then, still in `push`, it signs the pushed digest with cosign, keyless, and attests the
-# SBOM that `build` generated for the scanned image. `push` is the only job that can mint
-# the OIDC token that this needs. Keyless means Sigstore's public Fulcio issues the
+# Between the push and the alias, `push` signs the pushed digest with cosign, keyless, and
+# attests the SBOM that `build` generated for the scanned image, so the `main` alias, which
+# the image updater deploys, only ever names a signed digest. `push` is the only job that
+# can mint the OIDC token that this needs. Keyless means Sigstore's public Fulcio issues the
 # certificate and its public Rekor log records each signature and attestation for good,
 # with the organisation and repository names, the workflow path, the branch, the commit
 # SHA and the time of publication; the image and the code stay private. A failure to sign
-# or to attest fails the publication, after three attempts. What a signature must say to
-# be believed is the verify-signature action's policy: exact identity, never a pattern.
+# or to attest fails the publication, after three attempts, with `main` unmoved. What a
+# signature must say to be believed is the verify-signature action's policy: exact
+# identity, never a pattern.
 #
 # The scan and the gate run unconditionally (the gate fails when the scan left no
 # report), and nothing leaves the build job before them; the push sends only the image
@@ -246,7 +248,9 @@ jobs:
     name: Push
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # The push, then two cosign steps of up to three attempts, 3 minutes each (cosign's own
+    # timeout), with 30 seconds of pauses: 19 minutes in the worst case.
+    timeout-minutes: 20
     permissions:
       contents: read
       packages: write   # push the image
@@ -292,6 +296,7 @@ jobs:
       - name: Install cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
+          # renovate: datasource=github-releases depName=sigstore/cosign
           cosign-release: v3.1.7
 
       - name: Log in to GHCR
@@ -331,8 +336,57 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "**Published** \`$IMAGE@$digest\` as \`$TAG\`" >> "$GITHUB_STEP_SUMMARY"
 
-      # The alias the image updater follows. Moved only after main-<sha> is pushed, and
-      # checked to resolve to that same digest: `main` names exactly what was scanned.
+      # Keyless: the job's OIDC token (`id-token: write`, held by this job alone) buys a
+      # short-lived certificate from Sigstore's public Fulcio, and the signature is entered
+      # in the public Rekor log, for good, with the organisation, repository, workflow
+      # path, branch, commit and time; the image and the code stay private. By digest,
+      # never by tag. After three attempts a failure fails the job: main-<sha> is pushed
+      # but `main` has not moved, so nothing deploys the unsigned image.
+      - name: Sign the image
+        id: sign
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          max_attempts=3
+          backoff_seconds=10
+          attempt=1
+          until cosign sign --yes "$IMAGE@$DIGEST"; do
+            if [ "$attempt" -ge "$max_attempts" ]; then
+              echo "::error title=Signing failed::cosign could not sign $IMAGE@$DIGEST in $max_attempts attempts. main-<sha> is pushed but unsigned, and the main alias has not moved to it. Re-run the failed jobs."
+              exit 1
+            fi
+            echo "::warning title=Signing retried::Attempt $attempt of $max_attempts failed; trying again in $((attempt * backoff_seconds)) seconds."
+            sleep "$((attempt * backoff_seconds))"
+            attempt=$((attempt + 1))
+          done
+
+      # The SBOM that the build job generated for the scanned image, signed and attached to
+      # the digest as an SPDX attestation, so that the release reads it from the registry
+      # and not from a run that may have expired. Same retries, same public Rekor log.
+      - name: Attest the SBOM
+        id: attest
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          max_attempts=3
+          backoff_seconds=10
+          attempt=1
+          until cosign attest --yes --type spdxjson --predicate "$RUNNER_TEMP/handover/sbom.spdx.json" "$IMAGE@$DIGEST"; do
+            if [ "$attempt" -ge "$max_attempts" ]; then
+              echo "::error title=Attestation failed::cosign could not attest the SBOM of $IMAGE@$DIGEST in $max_attempts attempts. main-<sha> is pushed without an SBOM attestation, and the main alias has not moved to it. Re-run the failed jobs."
+              exit 1
+            fi
+            echo "::warning title=Attestation retried::Attempt $attempt of $max_attempts failed; trying again in $((attempt * backoff_seconds)) seconds."
+            sleep "$((attempt * backoff_seconds))"
+            attempt=$((attempt + 1))
+          done
+
+      # The alias the image updater follows, and it deploys whatever `main` names: it moves
+      # only once main-<sha> is pushed, signed and its SBOM attested, so `main` never names
+      # an unsigned digest. Checked to resolve to that same digest: `main` names exactly
+      # what was scanned.
       - name: Move the main alias
         id: tag-main
         env:
@@ -348,56 +402,9 @@ jobs:
             exit 1
           fi
 
-      # Keyless: the job's OIDC token (`id-token: write`, held by this job alone) buys a
-      # short-lived certificate from Sigstore's public Fulcio, and the signature is entered
-      # in the public Rekor log, for good, with the organisation, repository, workflow
-      # path, branch, commit and time; the image and the code stay private. By digest,
-      # never by tag. After three attempts a failure fails the job: the image is already
-      # published, and an unsigned one does not pass the release.
-      - name: Sign the image
-        id: sign
-        env:
-          DIGEST: ${{ steps.push.outputs.digest }}
-        run: |
-          set -euo pipefail
-          max_attempts=3
-          backoff_seconds=10
-          attempt=1
-          until cosign sign --yes "$IMAGE@$DIGEST"; do
-            if [ "$attempt" -ge "$max_attempts" ]; then
-              echo "::error title=Signing failed::cosign could not sign $IMAGE@$DIGEST in $max_attempts attempts. The image is published but unsigned, and the release refuses it. Re-run the failed jobs."
-              exit 1
-            fi
-            echo "::warning title=Signing retried::Attempt $attempt of $max_attempts failed; trying again in $((attempt * backoff_seconds)) seconds."
-            sleep "$((attempt * backoff_seconds))"
-            attempt=$((attempt + 1))
-          done
-
-      # The SBOM that the build job generated for the scanned image, signed and attached to
-      # the digest as an SPDX attestation, so that the release reads it from the registry
-      # and not from a run that may have expired. Same retries, same Rekor entry.
-      - name: Attest the SBOM
-        id: attest
-        env:
-          DIGEST: ${{ steps.push.outputs.digest }}
-        run: |
-          set -euo pipefail
-          max_attempts=3
-          backoff_seconds=10
-          attempt=1
-          until cosign attest --yes --type spdxjson --predicate "$RUNNER_TEMP/handover/sbom.spdx.json" "$IMAGE@$DIGEST"; do
-            if [ "$attempt" -ge "$max_attempts" ]; then
-              echo "::error title=Attestation failed::cosign could not attest the SBOM of $IMAGE@$DIGEST in $max_attempts attempts. The image is published but has no SBOM attestation, and the release refuses it. Re-run the failed jobs."
-              exit 1
-            fi
-            echo "::warning title=Attestation retried::Attempt $attempt of $max_attempts failed; trying again in $((attempt * backoff_seconds)) seconds."
-            sleep "$((attempt * backoff_seconds))"
-            attempt=$((attempt + 1))
-          done
-
       # Last, so that a re-run of this job after any failure above still finds the
-      # artifact: a step that can fail after the push (signing, attestation) goes before
-      # this one. Only the image's artifact: the SBOM's is kept for its 7 days.
+      # artifact: a step that can fail after the push (signing, attestation, the alias)
+      # goes before this one. Only the image's artifact: the SBOM's is kept for its 7 days.
       # A failed delete is a warning, not a failure: the artifact expires after one day.
       - name: Delete the hand-over artifact
         id: delete-handover

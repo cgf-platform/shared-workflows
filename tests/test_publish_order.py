@@ -13,13 +13,14 @@ tests. What is pinned here, on the parsed workflows, is:
   order; the scan and the gate carry no `if:`, and nothing from the scan to the hand-over
   has `continue-on-error`; nothing in `build` writes to the registry;
 - in `push`, the download, the load that checks the image ID, the cosign installer, the
-  login, the push, the `main` alias, the signature and the SBOM attestation each exist
+  login, the push, the signature, the SBOM attestation and the `main` alias each exist
   once, in that order; only the push and then the alias write to the registry, in the forms
   listed at RUN_REGISTRY_WRITE; the push re-reads the image ID and refuses one that differs
   from the recorded ID; the signature and the attestation are of the digest the push
-  reported, come after the push and the alias, stop the job when they fail, and cannot be
-  skipped; the hand-over artifact is deleted last, so that "Re-run failed jobs" of the push
-  job still finds it;
+  reported, come after the push and before the alias (the image updater deploys what `main`
+  names, so `main` only ever names a signed digest), stop the job when they fail, and
+  cannot be skipped; the hand-over artifact is deleted last, so that "Re-run failed jobs"
+  of the push job still finds it; the job's timeout covers the worst case of the retries;
 - the push job is the only job of the repository that can mint an OIDC token (`id-token:
   write`), which is what keyless signing needs;
 - the SBOM that is attested is the one the build job generated for the scanned image: it is
@@ -415,12 +416,12 @@ def push_steps_problems(steps: list[dict]) -> list[str]:
             (load, login, "the registry credential is written only after the loaded ID is checked"),
             (install, login, "a tool that cannot be installed must stop the job before the registry is touched"),
             (login, push, "the push needs the registry credential"),
+            (push, sign, "the signature is of a digest that is pushed"),
+            (push, attest, "the attestation is of a digest that is pushed"),
+            (sign, alias, "`main` only names a digest that is signed: the image updater deploys it"),
+            (attest, alias, "`main` only names a digest whose SBOM is attested: the image updater deploys it"),
             (push, alias, "`main` only moves to a digest that is already pushed"),
-            (alias, sign, "the signature is of a digest that is pushed and named by `main`"),
-            (alias, attest, "the attestation is of a digest that is pushed and named by `main`"),
             (alias, delete, "the hand-over is deleted only once the image is published"),
-            (sign, delete, "the hand-over is kept until the image is signed, for a re-run"),
-            (attest, delete, "the hand-over is kept until the SBOM is attested, for a re-run"),
         ),
     )
     if delete != len(steps) - 1:
@@ -768,21 +769,33 @@ class PublishJobsTest(unittest.TestCase):
 class SigningTest(unittest.TestCase):
     """Keyless signing and the SBOM attestation: where they sit, what they hold, what they use."""
 
-    def test_sign_after_push_and_alias(self) -> None:
+    def test_sign_after_push_and_before_alias(self) -> None:
+        # The image updater deploys what `main` names: `main` moves only to a signed digest.
         for name in PUBLISH_WORKFLOWS:
             with self.subTest(name):
                 steps = steps_of(read(name), PUSH_JOB)
                 push = index_of(steps, is_push)
-                alias = index_of(steps, is_main_alias)
                 sign = index_of(steps, is_sign)
                 attest = index_of(steps, is_attest)
+                alias = index_of(steps, is_main_alias)
                 delete = index_of(steps, is_delete)
 
-                self.assertLess(push, alias)
-                self.assertLess(alias, sign)
+                self.assertLess(push, sign)
                 self.assertLess(sign, attest)
-                self.assertLess(attest, delete)
+                self.assertLess(attest, alias)
+                self.assertLess(alias, delete)
                 self.assertEqual(len(steps) - 1, delete)
+
+    def test_the_push_job_timeout_covers_the_worst_case_of_the_retries(self) -> None:
+        # cosign's own timeout is 3 minutes per call (`--timeout`, default 3m0s). Each of the
+        # two steps makes up to 3 calls and sleeps 10 s then 20 s between them: 9.5 minutes,
+        # so 19 minutes for both, before the push itself.
+        worst_case_minutes = 2 * (3 * 3 + 30 / 60)
+        for name in PUBLISH_WORKFLOWS:
+            with self.subTest(name):
+                self.assertGreaterEqual(
+                    job_of(read(name), PUSH_JOB)["timeout-minutes"], worst_case_minutes
+                )
 
     def test_only_push_job_has_id_token(self) -> None:
         holders = []
@@ -1054,6 +1067,9 @@ class PushJobScriptsTest(unittest.TestCase):
                     self.assertEqual(3, len(calls), calls)
                     self.assertEqual(2, len(sleeps), sleeps)
                     self.assertRegex(done.stdout, r"::error[^\n]*" + self.SCANNED)
+                    # The message says `main` has not moved; a backtick in it would run a command.
+                    self.assertRegex(done.stdout, r"::error[^\n]*main alias has not moved")
+                    self.assertEqual("", done.stderr)
 
 
 class BuilderTest(unittest.TestCase):
@@ -1340,14 +1356,15 @@ class OrderCheckCatchesMistakesTest(unittest.TestCase):
                     "only the push, then the main alias",
                 )
 
-    def test_signature_or_attestation_before_the_alias_is_caught(self) -> None:
+    def test_alias_moved_before_the_signature_or_the_attestation_is_caught(self) -> None:
+        cases = (
+            ("sign", is_sign, "`main` only names a digest that is signed"),
+            ("attest", is_attest, "`main` only names a digest whose SBOM is attested"),
+        )
         for name in PUBLISH_WORKFLOWS:
-            for step, predicate in (("sign", is_sign), ("attest", is_attest)):
+            for step, predicate, expected in cases:
                 with self.subTest(workflow=name, step=step):
-                    self.assert_caught(
-                        swapped(read(name), is_main_alias, predicate),
-                        "is of a digest that is pushed and named by `main`",
-                    )
+                    self.assert_caught(swapped(read(name), is_main_alias, predicate), expected)
 
     def test_signature_or_attestation_after_the_delete_is_caught(self) -> None:
         for name in PUBLISH_WORKFLOWS:
@@ -1356,7 +1373,7 @@ class OrderCheckCatchesMistakesTest(unittest.TestCase):
                     problems = order_violations(swapped(read(name), predicate, is_delete))
 
                     self.assertTrue(any("must be the last step" in p for p in problems), problems)
-                    self.assertTrue(any("is kept until the" in p for p in problems), problems)
+                    self.assertTrue(any("`main` only names a digest" in p for p in problems), problems)
 
     def test_missing_installer_signature_or_attestation_is_caught(self) -> None:
         cases = (
@@ -1368,6 +1385,14 @@ class OrderCheckCatchesMistakesTest(unittest.TestCase):
             for case, predicate, expected in cases:
                 with self.subTest(workflow=name, case=case):
                     self.assertIn(expected, order_violations(without(read(name), predicate)))
+
+    def test_signature_or_attestation_before_the_push_is_caught(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            for step, predicate in (("sign", is_sign), ("attest", is_attest)):
+                with self.subTest(workflow=name, step=step):
+                    self.assert_caught(
+                        swapped(read(name), is_push, predicate), "is of a digest that is pushed"
+                    )
 
     def test_installer_after_the_login_is_caught(self) -> None:
         for name in PUBLISH_WORKFLOWS:
