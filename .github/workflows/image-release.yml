@@ -168,7 +168,9 @@ jobs:
           github-token: ${{ github.token }}
 
       # The digest is read from the registry for the commit that will be released, and from
-      # nowhere else: it is what is verified, scanned, gated, tagged and reported.
+      # nowhere else: it is what is verified, scanned, gated, tagged and reported. Whatever
+      # goes wrong stops the job; the registry's own words are in the message, so a refusal or
+      # an outage is not read as an image that was never published.
       - name: Read the digest of main-<sha>
         id: digest
         env:
@@ -176,10 +178,13 @@ jobs:
           COMMIT: ${{ steps.commit.outputs.commit }}
         run: |
           set -euo pipefail
-          digest=$(docker buildx imagetools inspect "$IMAGE:main-$COMMIT" --format '{{json .Manifest}}' \
+          registry_errors=$(mktemp)
+          trap 'rm -f "$registry_errors"' EXIT
+          digest=$(docker buildx imagetools inspect "$IMAGE:main-$COMMIT" --format '{{json .Manifest}}' 2> "$registry_errors" \
                    | jq -r '.digest // empty') || digest=""
           if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo "::error title=No image::$IMAGE:main-$COMMIT has no digest in the registry: it was never published, or the registry cleanup deleted it. Release a commit whose image is still published."
+            said=$(tr '\n' ' ' < "$registry_errors")
+            echo "::error title=No image::$IMAGE:main-$COMMIT has no digest in the registry: it was never published, or the registry cleanup deleted it, or the registry could not be read (the registry said: ${said:-nothing}). Release a commit whose image is still published."
             exit 1
           fi
           echo "digest=$digest" >> "$GITHUB_OUTPUT"

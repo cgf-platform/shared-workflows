@@ -525,6 +525,34 @@ class ScriptTest(unittest.TestCase):
         self.assertEqual([f"buildx imagetools inspect {IMAGE}:main-{SHA} --format {{{{json .Manifest}}}}"], calls["docker"])
         self.assertEqual({"digest": DIGEST}, self.outputs(tmp))
 
+    def test_what_the_registry_said_is_in_the_error_so_an_outage_is_not_read_as_never_published(self) -> None:
+        # Still fail-closed: the job stops either way. But "never published" and "the registry
+        # refused us" are different problems, and the one who reads the log needs to tell them apart.
+        cases = {
+            "not authorised": f"ERROR: failed to authorize: {IMAGE}:main-{SHA}: 401 Unauthorized",
+            "not found": f"ERROR: {IMAGE}:main-{SHA}: not found",
+            "unreachable": "ERROR: failed to do request: Head https://ghcr.io/v2/: dial tcp: connection refused",
+        }
+        for case, stderr in cases.items():
+            with self.subTest(case):
+                done, _, tmp = self.read_digest(f"echo '{stderr}' >&2; exit 1")
+
+                self.assertEqual(1, done.returncode)
+                self.assertRegex(done.stdout, r"::error title=No image::[^\n]*" + re.escape(stderr))
+                self.assertEqual({}, self.outputs(tmp))
+
+    def test_a_registry_error_over_several_lines_stays_on_one_annotation_line(self) -> None:
+        done, _, _ = self.read_digest("printf 'first line\\nsecond line\\n' >&2; exit 1")
+
+        self.assertEqual(1, done.returncode)
+        self.assertRegex(done.stdout, r"::error title=No image::[^\n]*first line second line")
+
+    def test_the_error_still_names_the_image_when_the_registry_said_nothing(self) -> None:
+        done, _, _ = self.read_digest("exit 1")
+
+        self.assertEqual(1, done.returncode)
+        self.assertRegex(done.stdout, r"::error title=No image::[^\n]*main-" + SHA)
+
     def test_an_image_that_cannot_be_read_or_has_no_digest_stops_the_job(self) -> None:
         cases = {
             "the registry refuses": "exit 1",
