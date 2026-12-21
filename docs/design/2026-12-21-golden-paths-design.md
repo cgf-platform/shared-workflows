@@ -52,7 +52,8 @@ Today the fleet has drifted into two shapes:
   only. A contract path is worth designing once two products need the same steps.
 - Progressive delivery (Kargo) and signature verification at admission: platform phase 5, with the
   production cluster.
-- Image signing and provenance: open, see §9.
+- Verifying signatures at admission in the cluster (Kyverno or equivalent): platform phase 5. Signing
+  and verifying at release are in scope (§7.2, §7.3).
 - Mobile CI (`dineroo_mobile`).
 - Moving Dineroo's services now: each moves when it arrives on `platform-gitops`.
 - Self-hosted runners: only past 60 % of the minutes quota, by a platform ADR.
@@ -125,6 +126,12 @@ image ID, digest as output, `main-<sha>` plus the `main` alias). Changes:
   builds of one commit produce the same image. Closes finding 3 at the CI end; `build-conventions`
   carries the same pin.
 - **JRE check**: `image-facts` learns the current Paketo layer layout. Closes finding 8.
+- **Keyless signing** (cosign, Sigstore public instance), in the push job only, after the push:
+  `cosign sign` on the digest, and `cosign attest` for the SBOM and the build provenance. The push
+  job alone gets `id-token: write`; no pull request ever does. A signing failure fails the
+  publication, after retries: an unsigned image would not pass the release anyway. GitHub's own
+  artifact attestations are not used: on the Free, Pro and Team plans they cover public repositories
+  only.
 
 ### 7.3 Release
 
@@ -133,9 +140,13 @@ image ID, digest as output, `main-<sha>` plus the `main` alias). Changes:
 1. takes a commit of `main` (default: the newest carrying the `dev/healthy` status) and the digest
    of its `main-<sha>` image;
 2. refuses if that commit does not carry `dev/healthy`;
-3. rescans the digest against today's vulnerability database, through the same gate;
-4. adds the `vX.Y.Z` tag **without rebuilding** (registry-side tag copy);
-5. cuts the GitHub Release `vX.Y.Z` with the SBOM and notes.
+3. verifies the digest's signature against the **exact identity**: the platform publish workflow at a
+   `v5` tag, the source repository (`cgf-dsi/<product>`), `refs/heads/main`, and the issuer
+   `https://token.actions.githubusercontent.com`; never an organisation-wide pattern. The policy
+   lives in this repo, with tests, so no product writes its own;
+4. rescans the digest against today's vulnerability database, through the same gate;
+5. adds the `vX.Y.Z` tag **without rebuilding** (registry-side tag copy);
+6. cuts the GitHub Release `vX.Y.Z` with the SBOM and notes.
 
 It is built with the paths but first used after `dev/healthy` exists (Batio F7).
 
@@ -173,6 +184,9 @@ Each product records its product-specific jobs in its own architecture decision 
 
 ## 8. Success criteria
 
+- Every image published on `main` carries a keyless signature and an SBOM attestation; `image-release`
+  refuses an unsigned digest and one signed by any other identity (tests in `tests/`).
+
 - Each generic check exists once, in this repo, with tests in `tests/` like the existing actions.
 - `batio-api`, `batio-app`, `batio-contract`: every job is a call to this repo or carries
   `# Product-specific`; no copied audit or scan remains.
@@ -181,11 +195,18 @@ Each product records its product-specific jobs in its own architecture decision 
 - Monthly CI minutes for Batio's repos do not rise (December 2026 is the baseline).
 - The README shows each path and its callers; the deprecated workflows say what replaces them.
 
-## 9. Open, for the porteur
+## 9. Decided by the porteur
 
-- **Image signing and provenance.** GitHub's artifact attestations look tied to Enterprise Cloud for
-  private repositories (to confirm); keyless cosign signing would write the repository names into the
-  public Sigstore log. Decide with platform phase 5, when admission can verify a signature.
+- **Keyless signing, accepted on 21/12/2026**, knowing its cost: every signature adds a permanent,
+  public entry to Sigstore's transparency log (Rekor) carrying the organisation and repository names,
+  the workflow path, the branch, the commit SHA and the time of publication. The code and the images
+  stay private. In exchange there is no signing key to store, leak or rotate, which matters here
+  because the organisation sends repository secrets to fork pull requests.
+- **The safeguard that makes it sound** is the exact-identity verification of §7.3: a pattern as
+  loose as "issued by GitHub" or "any repo of `cgf-dsi`" would let any workflow in the organisation
+  sign an image that passes.
+- **What a signature does not prove**: that the code is good. Review, `main-guard` and SHA pinning
+  stay in place.
 
 ## 10. Calls made in this design (check them)
 
