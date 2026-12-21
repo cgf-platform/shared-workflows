@@ -8,9 +8,10 @@ name: service-publish
 # and no GitHub Release: a later release retags a digest that already ran, it does
 # not rebuild. service-release stays for products that release by rebuilding.
 #
-# The scan, the report check and the gate run unconditionally, and the login, the push
-# and the alias come after them; the push sends only the image ID that was scanned
-# (tests/test_publish_order.py). The late login is defence in depth: see the login step.
+# The scan and the gate run unconditionally (the gate fails when the scan left no
+# report), and the login, the push and the alias come after them; the push sends only
+# the image ID that was scanned (tests/test_publish_order.py). The late login is defence
+# in depth: see the login step.
 #
 # Callers must grant exactly:
 #   permissions:
@@ -184,13 +185,6 @@ jobs:
           severity-cutoff: ${{ inputs.severity-cutoff }}
           only-fixed: true
           output-format: sarif
-
-      # Fail closed: the gate passes when it finds no report, so a scan that wrote
-      # nothing would let the image through. This stops the job first.
-      - name: Check the scan produced a report
-        uses: cgf-platform/shared-workflows/.github/actions/scan-report-check@v4.1.0
-        with:
-          sarif-file: ${{ steps.scan.outputs.sarif }}
 
       # Informational supply-chain record of exactly the bytes about to be published.
       # Never blocks: a syft hiccup must not fail an otherwise green publication.

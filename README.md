@@ -324,16 +324,17 @@ is blocked with no way to see why. The gate always writes the finding table to t
 run summary first.
 
 **Scan before push, and fail closed.** The publish workflows build into the runner's
-engine, record the image ID, scan, check that the scan left a readable SARIF report,
-gate, and only then log in to the registry and push the image whose ID was recorded;
-`main` moves last, and only to the digest just pushed. The report check exists because
-the gate alone passes when it finds no report. The late login is defence in depth (see
+engine, record the image ID, scan, gate, and only then log in to the registry and push
+the image whose ID was recorded; `main` moves last, and only to the digest just pushed.
+The gate fails closed by itself: a scan that left no report, an unreadable one or one
+that is not SARIF fails it, so a scan that wrote nothing cannot read as "nothing found".
+The late login is defence in depth (see
 [Usage](#publishing-every-push-to-main-without-a-version)).
 [`tests/test_publish_order.py`](tests/test_publish_order.py) parses the workflows and
 fails if a registry write it recognises (listed in the test) or the login moves above
-the gate, if the ID record, the scan, the report check and the gate leave that order,
-if any of those three carries an `if:`, or if a step from the scan to the `main` alias
-could fail without stopping the job.
+the gate, if the ID record, the scan and the gate leave that order, if the scan or the
+gate carries an `if:`, or if a step from the scan to the `main` alias could fail
+without stopping the job.
 `docker-release` predates this rule and pushes without a scan; see the
 [changelog](CHANGELOG.md).
 
@@ -360,8 +361,7 @@ moving `v2` alias — a moving tag is `@master` with better manners.
     setup-jvm/                wrapper validation + JDK (from gradle.properties) + Gradle cache
     jvm-report/               JUnit + JaCoCo -> run summary; uploads HTML reports
     image-facts/              size, platform, run-as user, JDK-vs-JRE, buildpacks
-    vulnerability-gate/       renders Grype SARIF, then gates on severity
-    scan-report-check/        fails when the scan left no readable SARIF report (publish)
+    vulnerability-gate/       renders Grype SARIF, then gates on severity; no report fails it
     image-check/              runs an app's image check script, confined to its checkout
     main-guard/               classifies pushed commits, opens a `main-guard` issue per bad one
     registry-cleanup/         deletes old main-* package versions, keeps what may deploy
