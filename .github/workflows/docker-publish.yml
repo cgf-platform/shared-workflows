@@ -193,8 +193,11 @@ jobs:
 
       # The SBOM of exactly the bytes about to be published. The push job attests it to
       # the pushed digest, so it is no longer a record that may be missing: a failure here
-      # stops the build, before anything is pushed. It runs even when the gate fails, so
-      # that a blocked image still has its record.
+      # stops the build, before anything is pushed. It runs before the gate, not after it,
+      # and does not wait for the steps before it to succeed (`!cancelled()`), so an image
+      # that fails an earlier check still has its record. A failure of the SBOM or of its
+      # upload therefore fails the job before the gate has given its verdict; the outcome is
+      # the same, nothing is pushed.
       - name: Generate SBOM
         if: ${{ !cancelled() }}
         uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
@@ -253,8 +256,10 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     # The push, then two cosign steps of up to three attempts, 3 minutes each (cosign's own
-    # timeout), with 30 seconds of pauses: 19 minutes in the worst case.
-    timeout-minutes: 20
+    # timeout), with 30 seconds of pauses: 19 minutes in the worst case, and the download,
+    # `docker load` and `docker push` of a 100 to 250 MB image come before them. A timeout
+    # kills a healthy publication, and `main` does not move, so the margin is generous.
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: write   # push the image

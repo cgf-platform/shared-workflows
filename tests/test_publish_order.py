@@ -596,6 +596,20 @@ def with_condition_text(text: str, step_name: str, condition: list[str]) -> str:
     return text[:end] + "".join(f"{indent}{line}\n" for line in condition) + text[end:]
 
 
+def comment_above(name: str, step_name: str) -> str:
+    """The comment lines right above the step called `step_name`, joined into one text."""
+    lines = read_text(name).splitlines()
+    marker = f"- name: {step_name}"
+    found = [i for i, line in enumerate(lines) if line.strip() == marker]
+    assert len(found) == 1, f"expected one step named {step_name!r} in {name}, found {len(found)}"
+    comment: list[str] = []
+    for line in reversed(lines[: found[0]]):
+        if not line.strip().startswith("#"):
+            break
+        comment.append(line.strip().lstrip("#").strip())
+    return " ".join(reversed(comment))
+
+
 class YamlParserTest(unittest.TestCase):
     def test_missing_ruby_fails_with_a_message_saying_why_it_is_needed(self) -> None:
         with mock.patch.object(subprocess, "run", side_effect=FileNotFoundError("ruby")):
@@ -827,6 +841,13 @@ class SigningTest(unittest.TestCase):
                 self.assertGreaterEqual(
                     job_of(read(name), PUSH_JOB)["timeout-minutes"], worst_case_minutes
                 )
+
+    def test_the_push_job_timeout_leaves_room_for_the_transfer_of_a_large_image_as_well(self) -> None:
+        # The 19 minutes of cosign's worst case leave nothing for the download, `docker load` and
+        # `docker push` of a 100 to 250 MB image: a timeout there would kill a healthy publication.
+        for name in PUBLISH_WORKFLOWS:
+            with self.subTest(name):
+                self.assertEqual(30, job_of(read(name), PUSH_JOB)["timeout-minutes"])
 
     def test_only_push_job_has_id_token(self) -> None:
         holders = []
@@ -1180,6 +1201,28 @@ class PushJobScriptsTest(unittest.TestCase):
                     # The message says `main` has not moved; a backtick in it would run a command.
                     self.assertRegex(done.stdout, r"::error[^\n]*main alias has not moved")
                     self.assertEqual("", done.stderr)
+
+
+class CommentsTellTheTruthTest(unittest.TestCase):
+    """A comment that overclaims is read as a guarantee: these pin what the code does."""
+
+    def test_the_sbom_is_generated_and_kept_before_the_gate_and_the_comment_says_so(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            with self.subTest(name):
+                steps = steps_of(read(name), BUILD_JOB)
+                comment = comment_above(name, "Generate SBOM")
+
+                self.assertLess(index_of(steps, is_sbom_generation), index_of(steps, is_sbom_upload))
+                self.assertLess(index_of(steps, is_sbom_upload), index_of(steps, is_gate))
+                self.assertIn("before the gate", comment)
+                self.assertNotIn("even when the gate fails", comment)
+
+    def test_the_builder_comment_says_what_is_pinned_and_what_is_not(self) -> None:
+        comment = comment_above(SERVICE_PUBLISH, "Build, test and package image")
+
+        self.assertIn("builder and its buildpacks are pinned", comment)
+        self.assertRegex(comment, r"run image[^.]*(?:not pinned|resolved)")
+        self.assertRegex(comment, r"`--builder` names the pinned builder and overrides any builder the service's build script sets")
 
 
 class BuilderTest(unittest.TestCase):
