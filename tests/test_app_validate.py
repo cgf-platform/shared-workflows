@@ -460,6 +460,13 @@ class ImageJobTest(unittest.TestCase):
         self.assertEqual("type=gha", build["with"]["cache-from"])
         self.assertNotIn("cache-to", build["with"])
 
+    def test_the_build_record_is_kept_a_week(self) -> None:
+        # build-push-action uploads a build record on every run; without this variable it
+        # is kept for the repository's default retention.
+        build = only(steps("image"), "build", uses_prefix(BUILD))
+
+        self.assertEqual({"DOCKER_BUILD_RECORD_RETENTION_DAYS": "7"}, build["env"])
+
     def test_the_push_detector_sees_a_push_in_this_workflow(self) -> None:
         workflow = copy.deepcopy(read(APP_VALIDATE))
         build = only(workflow["jobs"]["image"]["steps"], "build", uses_prefix(BUILD))
