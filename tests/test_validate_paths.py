@@ -27,9 +27,10 @@ import unittest
 from yaml_helpers import read
 
 SERVICE_VALIDATE = "service-validate.yml"
+APP_VALIDATE = "app-validate.yml"
 WORKFLOW_AUDIT = "workflow-audit.yml"
 # The workflows a pull request reaches. A new validate-path workflow is added here.
-VALIDATE_PATH_WORKFLOWS = (SERVICE_VALIDATE, WORKFLOW_AUDIT)
+VALIDATE_PATH_WORKFLOWS = (SERVICE_VALIDATE, APP_VALIDATE, WORKFLOW_AUDIT)
 
 ALLOWED_SCOPES = {"contents", "packages", "actions"}
 ALLOWED_LEVELS = {"read", "none"}

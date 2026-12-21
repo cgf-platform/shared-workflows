@@ -128,6 +128,39 @@ workflow runs other jobs before `publish` also sets `concurrency` on that workfl
 (`group: main-${{ github.ref }}`, `cancel-in-progress: false`); otherwise an older
 commit whose earlier jobs ran longer can publish last and move `main` backwards.
 
+### Validating a Dockerfile app before the merge
+
+`app-validate` is the pull-request stage of `docker-publish`: the same build, image check,
+scan and gate, without the push, so a vulnerable image fails in the pull request and not
+after the merge. It also runs the app's own verify command and the workflow audit.
+
+```yaml
+name: Validate
+
+on:
+  pull_request:
+  schedule:
+    - cron: '0 5 * * 1'   # new vulnerabilities are published without any change
+
+jobs:
+  validate:
+    permissions:
+      contents: read
+    uses: cgf-platform/shared-workflows/.github/workflows/app-validate.yml@v4.1.0
+    with:
+      verify-command: npm run verify
+      node-version: '24'
+      image-check: scripts/verify-image.sh
+      image-paths: |
+        ^Dockerfile$
+        ^src/
+```
+
+No secrets, and no write scope: nothing is pushed and no registry login is made. The image
+is built when one `image-paths` pattern matches a path the pull request changes, and on
+every scheduled run; without `image-paths` it is built every time. The caller sets its own
+`concurrency`. Call it from `pull_request`, never `pull_request_target`.
+
 ### Guarding `main` on the free plan
 
 GitHub's free plan has no branch protection in private repositories. A product that works
@@ -250,6 +283,16 @@ relative and resolve inside the checkout, so an absolute path or a `..` or symli
 escape fails the job before anything runs), `severity-cutoff`,
 `vulnerability-exceptions-file`, `timeout-minutes` (`30`). Outputs `image`, `digest`.
 No secrets.
+
+**`app-validate`** — `verify-command` (empty: no verify job; otherwise a shell command run
+from the repo root), `node-version` (empty: no Node setup; otherwise the verify job runs
+`npm ci` first and writes a CycloneDX SBOM, artifact `sbom-client`, after the command),
+`image-paths` (empty: the image job always runs; otherwise extended regular expressions,
+one per line, matched with `grep -E` against the changed paths; write the anchors
+yourself), `context` (`.`), `image-check`, `severity-cutoff` and
+`vulnerability-exceptions-file` (as `docker-publish`), `zizmor-config` (as
+`service-validate`). No secrets. Callers grant `contents: read`. The image job runs on a
+scheduled call whatever `image-paths` says.
 
 **`main-guard`** — `sha` (empty: every commit of the push; a full commit SHA on a manual
 run, and only that commit). No secrets. Callers grant `contents: read`,
@@ -386,6 +429,7 @@ moving `v2` alias — a moving tag is `@master` with better manners.
     docker-release.yml        the same release flow for Dockerfile apps
     service-publish.yml       every push to main: build once, scan, push main-<sha> and main
     docker-publish.yml        the same publication for Dockerfile apps
+    app-validate.yml          PR build, check and scan of a Dockerfile app's image, no push
     main-guard.yml            every push to main: flag commits without a green, merged PR
     registry-cleanup.yml      scheduled: delete main-* images older than 30 days (dry run first)
     library-validate.yml      PR build for a Gradle library
