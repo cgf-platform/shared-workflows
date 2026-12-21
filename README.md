@@ -267,10 +267,12 @@ jobs:
 ```
 
 `registry-cleanup` deletes the package versions last updated more than `max-age-days`
-(30) ago whose tags are all `main-*`, or that have none. It is a dry run unless
-`dry-run: false`: the run summary lists what would go and nothing is deleted. Switching
-to real deletion is a separate, later step, once a dry run's summary has been read and
-the Admin role below checked:
+(30) ago whose tags are all `main-*`, or that have none, and the cosign signature and SBOM
+attestation of an image it deletes (tag `sha256-<image digest>`, with `:` as `-`; the older
+`.sig`, `.att` and `.sbom` tags too). The signature of an image that is kept, a release
+included, stays. It is a dry run unless `dry-run: false`: the run summary lists what
+would go and nothing is deleted. Switching to real deletion is a separate, later step,
+once a dry run's summary has been read and the Admin role below checked:
 
 ```yaml
     with:
@@ -445,15 +447,19 @@ a step from the scan to the `main` alias could fail without stopping the job.
 [changelog](CHANGELOG.md).
 
 **A cleanup deletes only what it can prove is disposable.** `registry-cleanup` deletes a
-version only when it is older than the cutoff, every tag it carries is `main-*` (or it
-has none), it is not the most recent image whose commit carries `dev/healthy`, and no
-kept image index references it. A tag it does not know (`v1.2.3`, `main`, `latest`)
-keeps the version, and so do tags GitHub did not report. Whenever anything would be
-deleted, every kept version's manifest is read, so a tagged child of a kept index is kept
-too. An image index it needs and cannot read, a commit GitHub does not know that could
-be the `dev/healthy` one, or a timestamp it cannot read stops the job before anything is
-deleted; indexes go before their manifests, so a run stopped half-way leaves orphans,
-never a broken tagged image.
+version only when it is older than the cutoff, every tag it carries is `main-*` or the
+signature tag of an image that is not kept in the run (or it has none), it is not the
+most recent image whose commit carries `dev/healthy`, and no kept image index references
+it. A signature tag is exactly `sha256-` and 64 lowercase hex digits, optionally with
+`.sig`, `.att` or `.sbom`; a lookalike is an unknown tag and keeps the version. The
+signature of a kept image (a release, the `dev/healthy` image, an image too young to
+delete) is never deleted, and deleting an image deletes its signature in the same run.
+Any other tag (`v1.2.3`, `main`, `latest`) keeps the version, and so do tags GitHub did
+not report. Whenever anything would be deleted, every kept version's manifest is read, so
+a tagged child of a kept index is kept too. An image index it needs and cannot read, a
+commit GitHub does not know that could be the `dev/healthy` one, or a timestamp it cannot
+read stops the job before anything is deleted; indexes go before their manifests, so a
+run stopped half-way leaves orphans, never a broken tagged image.
 
 **Everything is pinned.** Third-party actions by commit SHA with a version
 comment; consumers pin this repo by immutable tag. There is deliberately no

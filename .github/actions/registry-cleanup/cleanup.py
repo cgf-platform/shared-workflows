@@ -3,12 +3,22 @@
 
 GitHub's free plan has 500 MB of package storage, and a product that publishes every
 push to main as `main-<sha>` fills it. This deletes the package versions last updated
-more than MAX_AGE_DAYS ago (30) that are disposable: all their tags are `main-*`, or
-they have none.
+more than MAX_AGE_DAYS ago (30) that are disposable: all their tags are `main-*` or
+signature tags of an image that is not kept, or they have none.
+
+A signature tag is what cosign gives the signatures and the SBOM attestation of an image on
+GHCR: `sha256-<64 lowercase hex>` (the image's digest with `:` as `-`), or that with `.sig`,
+`.att` or `.sbom` for the older layout. Its version is an index of its own, tagged apart
+from the image, so it would outlive the image for ever. It is disposable once the image it
+names is not kept in this run: deleted by this run, or not in the package at all. Deleting
+an image therefore deletes its signature in the same run (a signature version too young to
+delete waits for a later one). Any other tag shape, such as 63 hex digits, upper case or
+another suffix, is not a signature tag and keeps the version.
 
 Never deleted, whatever their age:
 - a version with any other tag: `v1.2.3` (a release), the `main` alias the image
   updater follows, `latest`, a bare version number;
+- the signature of an image that is kept, a release or the dev/healthy image included;
 - the most recent image whose commit carries the commit status `dev/healthy` in state
   success: the last image known to run healthy in development, the rollback target;
 - a manifest that a kept image index references. The per-platform images and the
@@ -53,6 +63,9 @@ from typing import Any
 HEALTHY_CONTEXT = "dev/healthy"
 DISPOSABLE_TAG_PREFIX = "main-"
 MAIN_TAG = re.compile(r"main-([0-9a-f]{40}|[0-9a-f]{64})")
+# cosign's tag for the signatures and attestations of an image: its digest with `:` as `-`,
+# plus `.sig`, `.att` or `.sbom` for the older layout.
+SIGNATURE_TAG = re.compile(r"sha256-([0-9a-f]{64})(?:\.sig|\.att|\.sbom)?")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 PACKAGE_NAME = re.compile(r"[a-z0-9]+(?:[._-][a-z0-9]+)*(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*")
 PER_PAGE = "per_page=100"
@@ -62,13 +75,26 @@ MANIFEST_TIMEOUT_SECONDS = 120
 def select_deletions(
     versions: list[dict], protected_digests: set[str], now: datetime, max_age_days: int = 30
 ) -> list[dict]:
-    """The versions to delete, in the order given: old, disposable and not protected."""
+    """The versions to delete, in the order given: old, disposable and not protected.
+
+    A signature is disposable once its image is not kept, and deleting an image makes its
+    signature disposable: the selection only grows, so repeat until it stops growing.
+    """
     cutoff = now - timedelta(days=max_age_days)
-    return [
-        version
-        for version in versions
-        if version["name"] not in protected_digests and is_disposable(version) and last_update(version) < cutoff
-    ]
+    listed = {version["name"] for version in versions}
+    selected: list[dict] = []
+    while True:
+        kept = listed - {version["name"] for version in selected}
+        grown = [
+            version
+            for version in versions
+            if version["name"] not in protected_digests
+            and is_disposable(version, kept)
+            and last_update(version) < cutoff
+        ]
+        if grown == selected:
+            return selected
+        selected = grown
 
 
 def tags_of(version: dict) -> list[str] | None:
@@ -77,10 +103,20 @@ def tags_of(version: dict) -> list[str] | None:
     return list(tags) if isinstance(tags, list) else None
 
 
-def is_disposable(version: dict) -> bool:
-    """Every tag is main-*, or there is none. Tags GitHub did not report keep the version."""
+def is_disposable(version: dict, kept_digests: set[str]) -> bool:
+    """Every tag is main-*, or a signature of an image not in `kept_digests`; or there is none.
+
+    Tags GitHub did not report keep the version, and so does any other tag.
+    """
     tags = tags_of(version)
-    return tags is not None and all(tag.startswith(DISPOSABLE_TAG_PREFIX) for tag in tags)
+    return tags is not None and all(is_disposable_tag(tag, kept_digests) for tag in tags)
+
+
+def is_disposable_tag(tag: str, kept_digests: set[str]) -> bool:
+    if tag.startswith(DISPOSABLE_TAG_PREFIX):
+        return True
+    signature = SIGNATURE_TAG.fullmatch(tag)
+    return signature is not None and f"sha256:{signature.group(1)}" not in kept_digests
 
 
 def last_update(version: dict) -> datetime:
@@ -323,7 +359,10 @@ def plan_deletions(api: GitHub, settings: Settings, versions: list[dict]) -> tup
 
 
 def summary_lines(settings: Settings, versions: list[dict], deletions: list[dict], healthy: dict | None) -> list[str]:
-    criteria = f"last updated more than {settings.max_age_days} days ago, tagged only `main-*` or untagged"
+    criteria = (
+        f"last updated more than {settings.max_age_days} days ago, tagged only `main-*` or as the "
+        f"signature of an image that is not kept, or untagged"
+    )
     if settings.dry_run:
         outcome = f"**Dry run: nothing was deleted.** {len(deletions)} of {len(versions)} versions would be ({criteria})."
     else:
