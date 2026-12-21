@@ -180,7 +180,10 @@ jobs:
             echo "No image path is listed: the image is built and checked."
             exit 0
           fi
-          changed=$(git diff --name-only "$BASE_SHA" HEAD)
+          # Without rename detection a file moved out of an image path is listed by its new path
+          # alone, and without `core.quotepath=off` git quotes and escapes a non-ASCII path, so
+          # an anchored pattern like `^src/` would not match it: either way the image is skipped.
+          changed=$(git -c core.quotepath=off diff --no-renames --name-only "$BASE_SHA" HEAD)
           # No `grep -q`: with pipefail, an early exit of grep could fail the pipeline on a match.
           # grep exits 1 when nothing matches and 2 on an invalid pattern: only 1 skips the image.
           status=0

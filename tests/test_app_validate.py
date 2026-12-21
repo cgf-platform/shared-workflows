@@ -636,7 +636,7 @@ class ChangesJobTest(unittest.TestCase):
     def test_the_patterns_are_matched_from_a_file_without_grep_q(self) -> None:
         script = code(only(steps("changes"), "filter", step_with_id("filter"))["run"])
 
-        self.assertIn('git diff --name-only "$BASE_SHA" HEAD', script)
+        self.assertIn('git -c core.quotepath=off diff --no-renames --name-only "$BASE_SHA" HEAD', script)
         self.assertRegex(script, r"grep -E -f \"\$patterns\"")
         # With pipefail, an early exit of grep could fail the pipeline on a match.
         self.assertNotRegex(script, r"grep\s+(?:-\w*q|--quiet)")
@@ -646,7 +646,10 @@ class ChangesScriptTest(unittest.TestCase):
     """The `changes` script, run for real in a scratch repository: base commit, then a
     commit changing `changed`."""
 
-    def run_script(self, image_paths: str, changed: list[str]) -> tuple[int, str, str]:
+    def run_script(
+        self, image_paths: str, changed: list[str], moved: dict[str, str] | None = None
+    ) -> tuple[int, str, str]:
+        """`moved` maps a path of the base commit to the path it is renamed to by the change."""
         script = only(steps("changes"), "filter", step_with_id("filter"))["run"]
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
@@ -671,9 +674,15 @@ class ChangesScriptTest(unittest.TestCase):
 
             git("init", "--quiet")
             (repo / "base.txt").write_text("base\n")
+            for name in moved or {}:
+                (repo / name).parent.mkdir(parents=True, exist_ok=True)
+                (repo / name).write_text("a file that is long enough to be recognised as moved\n" * 5)
             git("add", "-A")
             git("commit", "--quiet", "-m", "base")
             env["BASE_SHA"] = git("rev-parse", "HEAD")
+            for name, new_name in (moved or {}).items():
+                (repo / new_name).parent.mkdir(parents=True, exist_ok=True)
+                (repo / name).rename(repo / new_name)
             for name in changed:
                 (repo / name).parent.mkdir(parents=True, exist_ok=True)
                 (repo / name).write_text("changed\n")
@@ -698,6 +707,35 @@ class ChangesScriptTest(unittest.TestCase):
         status, output, _ = self.run_script("^Dockerfile$\n^src/", ["README.md", "docs/a.md"])
 
         self.assertEqual((0, "image=false"), (status, output))
+
+    def test_a_file_moved_out_of_an_image_path_still_builds_the_image(self) -> None:
+        # Git reports a rename by its new path alone, unless told not to detect renames, and
+        # the old path is the one that was part of the image.
+        status, output, _ = self.run_script("^src/", [], moved={"src/app.ts": "docs/app.ts"})
+
+        self.assertEqual((0, "image=true"), (status, output))
+
+    def test_a_file_moved_into_an_image_path_builds_the_image(self) -> None:
+        status, output, _ = self.run_script("^src/", [], moved={"docs/app.ts": "src/app.ts"})
+
+        self.assertEqual((0, "image=true"), (status, output))
+
+    def test_a_file_moved_between_two_paths_the_image_ignores_skips_it(self) -> None:
+        status, output, _ = self.run_script("^src/", [], moved={"docs/a.md": "notes/a.md"})
+
+        self.assertEqual((0, "image=false"), (status, output))
+
+    def test_a_path_with_non_ascii_characters_is_matched_as_written(self) -> None:
+        # By default git prints such a path quoted and escaped (`"src/\303\251.ts"`), which an
+        # anchored pattern like `^src/` does not match: the image would be skipped.
+        status, output, _ = self.run_script("^src/", ["src/\u00e9t\u00e9.ts"])
+
+        self.assertEqual((0, "image=true"), (status, output))
+
+    def test_a_pattern_can_name_a_non_ascii_path(self) -> None:
+        status, output, _ = self.run_script("^docs/\u00e9t\u00e9\\.md$", ["docs/\u00e9t\u00e9.md"])
+
+        self.assertEqual((0, "image=true"), (status, output))
 
     def test_patterns_are_anchored_by_their_author_not_by_the_workflow(self) -> None:
         status, output, _ = self.run_script("Dockerfile", ["docs/Dockerfile.md"])
