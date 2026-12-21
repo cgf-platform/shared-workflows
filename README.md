@@ -153,7 +153,9 @@ platform publish workflow at a release tag of that major, for that repository, o
 to `main`, issued by GitHub's OIDC provider: an exact identity, not "any workflow of the
 organisation", which would let any workflow sign an image that passes. The policy is
 `.github/actions/verify-signature/policy.py`, with its tests, so that no product writes its
-own. The caller logs in to `ghcr.io` first; the action takes no credential.
+own. The caller logs in to `ghcr.io` first; the action takes no credential. With the optional
+`sbom-output` (a path), it also writes the SPDX document of the verified attestation there:
+the SBOM of the digest that was checked, not a file fetched beside it.
 
 "Re-run failed jobs" works on a failed publication, a signing failure included: the push
 job downloads the artifacts by the IDs the build job reported, which hold for the whole
@@ -288,6 +290,60 @@ publish workflow, check on the package's settings that the calling repository ho
 before the first `dry-run: false`. Without it the delete is refused and the job names the
 setting. GitHub documents deletion with the `GITHUB_TOKEN` as a public preview.
 
+### Releasing an image that ran healthy
+
+`image-release` promotes an image that already ran healthy in development to `vX.Y.Z`,
+without rebuilding it. It is first used once the cluster reports the commit status
+`dev/healthy` on the commits of `main`; until then there is nothing for it to release. The
+caller is a manual workflow, run from `main` by the person who releases:
+
+```yaml
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version: { description: "Version, 1.2.3", required: true }
+      commit: { description: "Commit to release (empty: the newest that ran healthy)", required: false, default: "" }
+
+jobs:
+  release:
+    permissions:
+      contents: write
+      packages: write
+      statuses: read
+    uses: cgf-platform/shared-workflows/.github/workflows/image-release.yml@v4.1.0
+    with:
+      image-name: order-service
+      version: ${{ inputs.version }}
+      commit: ${{ inputs.commit }}
+      publish-workflow: service-publish
+```
+
+The `check` job, which writes nothing, finds the commit (the newest of the last 100 commits of
+`main` whose latest `dev/healthy` status is `success`, or the full SHA given, which must be
+one of them and healthy), reads the digest of `ghcr.io/<owner>/<image-name>:main-<sha>`, and
+refuses the version if `refs/tags/vX.Y.Z` or the registry tag `vX.Y.Z` exists or the version
+has a GitHub Release: a tag is never moved. It then verifies the digest's signature and SBOM
+attestation against the exact identity of the platform publish workflow for the calling
+repository (the `verify-signature` action; the repository is never an input), scans the
+digest again against today's vulnerability database, and gates (`high`, fixable findings only,
+exceptions from `.github/vulnerability-exceptions.json` at the head of `main`, read through the
+API without a checkout). Only then does the `release` job, which alone holds the write scopes,
+copy the tag registry-side (`docker buildx imagetools create`, so the tag names the very digest
+that was signed, scanned and gated, which is read back and compared) and create the GitHub
+Release `vX.Y.Z` at the chosen commit with the verified SBOM attached. Nothing is built.
+
+Inputs: `image-name` (required, a package name as in `registry-cleanup`), `version` (required,
+`1.2.3`, no leading `v`), `commit` (empty: the newest healthy commit), `publish-workflow`
+(required, `service-publish` or `docker-publish`). Outputs `digest` (the released
+`sha256:...`, the deployment identity) and `tag`. No secrets. Callers grant `contents: write`,
+`packages: write` and `statuses: read`, and nothing more; the workflow's own permissions are
+empty and `check` takes the read scopes only. Releases of one repository run one at a time,
+and none is cancelled. If the `release` job fails after the tag copy, "Re-run failed jobs"
+finishes it (the copy is of the same digest); "Re-run all jobs" is refused, because the tag
+exists.
+
 ## Inputs
 
 **`service-validate`** — `service-name` (required), `java-version` (empty: read
@@ -348,6 +404,12 @@ run, and only that commit). No secrets. Callers grant `contents: read`,
 **`registry-cleanup`** — `package-name` (required), `max-age-days` (`30`), `dry-run`
 (`true`). No secrets. Callers grant `packages: write` and `statuses: read`; deleting also
 needs the Admin role on the package (see [Usage](#keeping-the-registry-within-the-free-plan)).
+
+**`image-release`** — `image-name`, `version`, `commit` (empty), `publish-workflow`
+(`service-publish` or `docker-publish`). Outputs `digest`, `tag`. No secrets, never
+`secrets: inherit`. Callers grant `contents: write`, `packages: write`, `statuses: read`; the
+workflow refuses any run that is not on `main`, a pull request's included (see
+[Usage](#releasing-an-image-that-ran-healthy)).
 
 **`workflow-audit`** — `zizmor-config` (empty: the policy that ships beside the
 [`workflow-audit`](.github/actions/workflow-audit/) action, which hash-pins third-party
@@ -477,8 +539,9 @@ moving `v2` alias — a moving tag is `@master` with better manners.
     image-check/              runs an app's image check script, confined to its checkout
     main-guard/               classifies pushed commits, opens a `main-guard` issue per bad one
     registry-cleanup/         deletes old main-* package versions, keeps what may deploy
+    find-healthy-commit/      the newest commit of main that carries dev/healthy, or the one asked for
     validate-release-version/ strict semver check + "release must be new", env-only
-    verify-signature/         exact-identity check of a digest's cosign signature and SBOM attestation
+    verify-signature/         exact-identity check of a digest's cosign signature and SBOM attestation; can write the SBOM
     workflow-audit/           actionlint + zizmor over the checkout, with the default zizmor policy
   workflows/
     service-validate.yml      PR build and workflow audit, no write scope
@@ -490,6 +553,7 @@ moving `v2` alias — a moving tag is `@master` with better manners.
     app-validate.yml          PR build, check and scan of a Dockerfile app's image, no push
     main-guard.yml            every push to main: flag commits without a green, merged PR
     registry-cleanup.yml      scheduled: delete main-* images older than 30 days (dry run first)
+    image-release.yml         manual: tag the digest that ran healthy as vX.Y.Z, verified, no rebuild
     library-validate.yml      PR build for a Gradle library
     library-publish.yml       manual versioned publish of a Gradle library
     workflow-audit.yml        actionlint + zizmor over the caller's workflows and actions
