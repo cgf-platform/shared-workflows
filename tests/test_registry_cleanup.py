@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import io
+import itertools
 import json
 import os
 import sys
@@ -621,6 +622,56 @@ class MainTest(unittest.TestCase):
         deleted = result.api.deleted_ids()
         self.assertEqual({image["id"], signature["id"]}, set(deleted[:2]))
         self.assertEqual({platform["id"], bundle["id"]}, set(deleted[2:]))
+
+    def test_a_signature_index_is_never_deleted_before_its_image_in_the_same_run(self) -> None:
+        # Stopped half-way, a run that deleted the signature first would leave an unsigned image,
+        # which looks like a publication that failed to sign; the other way round it leaves an
+        # orphan signature, which the next run deletes. Whatever order GitHub lists them in.
+        first, second = self.v(1, [f"main-{sha(1)}"], 40), self.v(2, [f"main-{sha(2)}"], 40)
+        first_signature, second_signature = self.v(3, [signature_tag(1)], 40), self.v(4, [signature_tag(2)], 40)
+        by_image = {
+            first["id"]: first_signature["id"],
+            second["id"]: second_signature["id"],
+        }
+        every = [first, second, first_signature, second_signature]
+        routes = {f"DELETE {VERSIONS}/{v['id']}": None for v in every}
+
+        for listing in itertools.permutations(every):
+            with self.subTest(listing=[v["id"] for v in listing]):
+                result = self.run_cleanup({**routes, f"GET {VERSIONS}": list(listing)}, DRY_RUN="false")
+
+                deleted = result.api.deleted_ids()
+                self.assertEqual(sorted(v["id"] for v in every), sorted(deleted))
+                for image_id, signature_id in by_image.items():
+                    self.assertLess(deleted.index(image_id), deleted.index(signature_id))
+
+    def test_images_then_signature_indexes_then_untagged_manifests(self) -> None:
+        image, signature = self.v(1, [f"main-{sha(1)}"], 40), self.v(2, [signature_tag(1)], 40)
+        platform, bundle = self.v(3, [], 40), self.v(4, [], 40)
+        routes = {f"GET {VERSIONS}": [bundle, signature, platform, image]}
+        routes.update({f"DELETE {VERSIONS}/{v['id']}": None for v in (image, signature, platform, bundle)})
+
+        result = self.run_cleanup(
+            routes,
+            DRY_RUN="false",
+            manifests={digest(1): index(digest(3)), digest(2): index(digest(4))},
+        )
+
+        self.assertEqual(
+            [image["id"], signature["id"], bundle["id"], platform["id"]], result.api.deleted_ids()
+        )
+
+    def test_a_signature_whose_image_is_gone_is_deleted_with_the_others(self) -> None:
+        orphan, image = self.v(1, [signature_tag(9)], 40), self.v(2, [f"main-{sha(2)}"], 40)
+        routes = {
+            f"GET {VERSIONS}": [orphan, image],
+            f"DELETE {VERSIONS}/{orphan['id']}": None,
+            f"DELETE {VERSIONS}/{image['id']}": None,
+        }
+
+        result = self.run_cleanup(routes, DRY_RUN="false")
+
+        self.assertEqual({orphan["id"], image["id"]}, set(result.api.deleted_ids()))
 
     def test_dev_healthy_image_keeps_its_signature(self) -> None:
         image, signature = self.v(1, [f"main-{sha(1)}"], 40), self.v(2, [signature_tag(1)], 40)

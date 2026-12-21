@@ -11,8 +11,8 @@ GHCR: `sha256-<64 lowercase hex>` (the image's digest with `:` as `-`), or that 
 `.att` or `.sbom` for the older layout. Its version is an index of its own, tagged apart
 from the image, so it would outlive the image for ever. It is disposable once the image it
 names is not kept in this run: deleted by this run, or not in the package at all. Deleting
-an image therefore deletes its signature in the same run (a signature version too young to
-delete waits for a later one). Any other tag shape, such as 63 hex digits, upper case or
+an image therefore deletes its signature in the same run, after the image (a signature
+version too young to delete waits for a later one). Any other tag shape, such as 63 hex digits, upper case or
 another suffix, is not a signature tag and keeps the version.
 
 Never deleted, whatever their age:
@@ -353,9 +353,21 @@ def plan_deletions(api: GitHub, settings: Settings, versions: list[dict]) -> tup
             protected |= child_digests(read_manifest(settings.image, version["name"]))
             read.add(version["id"])
         deletions = select_deletions(versions, protected, now, settings.max_age_days)
-    # Indexes (tagged) before manifests (untagged): a run stopped half-way leaves orphan
-    # manifests for the next run, never a tagged image missing its manifests.
-    return sorted(deletions, key=lambda version: tags_of(version) == []), healthy
+    # Images, then their signature indexes, then manifests (untagged): a run stopped half-way
+    # leaves orphans for the next run to delete, never a tagged image missing its manifests and
+    # never an image whose signature is gone, which would look like a publication that failed
+    # to sign. The sort is stable: within one kind the order given is kept.
+    return sorted(deletions, key=deletion_rank), healthy
+
+
+def deletion_rank(version: dict) -> int:
+    """0 for an image, 1 for the index of signatures of an image, 2 for an untagged manifest."""
+    tags = tags_of(version)
+    if not tags:
+        return 2
+    if all(SIGNATURE_TAG.fullmatch(tag) for tag in tags):
+        return 1
+    return 0
 
 
 def summary_lines(settings: Settings, versions: list[dict], deletions: list[dict], healthy: dict | None) -> list[str]:
