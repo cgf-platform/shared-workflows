@@ -255,6 +255,14 @@ run, and only that commit). No secrets. Callers grant `contents: read`,
 (`true`). No secrets. Callers grant `packages: write` and `statuses: read`; deleting also
 needs the Admin role on the package (see [Usage](#keeping-the-registry-within-the-free-plan)).
 
+**`workflow-audit`** — `zizmor-config` (empty: the policy that ships beside the
+[`workflow-audit`](.github/actions/workflow-audit/) action, which hash-pins third-party
+actions and ref-pins this repo's own; otherwise a path in the caller's repo), `collect`
+(`default`, zizmor's `--collect`). Runs actionlint, pinned by digest, then zizmor, over the
+caller's workflows and actions; both report even when the first fails. No secrets.
+Callers grant `contents: read`. The action is the same audit as a step, for a job that
+already has its own checkout.
+
 **`library-validate`** / **`library-publish`** — for Gradle libraries and plugins
 published to GitHub Packages (`build-conventions`, `platform-starters`,
 `platform-catalog`, `platform-migrations`). `library-validate` is read-only PR CI
@@ -366,6 +374,7 @@ moving `v2` alias — a moving tag is `@master` with better manners.
     main-guard/               classifies pushed commits, opens a `main-guard` issue per bad one
     registry-cleanup/         deletes old main-* package versions, keeps what may deploy
     validate-release-version/ strict semver check + "release must be new", env-only
+    workflow-audit/           actionlint + zizmor over the checkout, with the default zizmor policy
   workflows/
     service-validate.yml      PR build, no write scope
     service-release.yml       build once, scan, SBOM, publish, GitHub Release
@@ -377,13 +386,15 @@ moving `v2` alias — a moving tag is `@master` with better manners.
     registry-cleanup.yml      scheduled: delete main-* images older than 30 days (dry run first)
     library-validate.yml      PR build for a Gradle library
     library-publish.yml       manual versioned publish of a Gradle library
+    workflow-audit.yml        actionlint + zizmor over the caller's workflows and actions
     ci.yml                    this repo's own CI (not reusable)
-tests/                        behaviour tests for the helper scripts, and the publish order
+tests/                        behaviour tests for the helper scripts, the publish order, the audit
 ```
 
 Composite actions are referenced as `cgf-platform/shared-workflows/.github/actions/<name>@<tag>`,
 not `./.github/actions/<name>` — inside a reusable workflow a relative path
-resolves against the *caller's* checkout, not this repo.
+resolves against the *caller's* checkout, not this repo. [`ci.yml`](.github/workflows/ci.yml),
+which nothing calls, is the exception: it audits with the local `workflow-audit`.
 
 `jvm-report/summarize.py` is a real file rather than an embedded `run:` block so
 it can be read, run and tested locally:
@@ -397,14 +408,16 @@ cd <service-repo> && SERVICE_NAME=order-service python3 path/to/summarize.py
 Every service runs code from here, so a mistake in a workflow is a fleet-wide
 incident. [`ci.yml`](.github/workflows/ci.yml) runs on every pull request:
 
-- `python3 -m unittest discover -s tests -v`, the behaviour tests for the helper scripts
-  and the order of the publish steps. The order test parses the workflows with Ruby's
-  standard YAML library, which the runner image ships (Python's has none); without
-  `ruby` it fails rather than skips.
-- **actionlint** (which also runs shellcheck over every `run:` block), pinned by digest.
-- **zizmor**, a security audit of workflows and composite actions. Policy:
-  [`.github/zizmor.yml`](.github/zizmor.yml). Inputs, secrets and the actor reach
-  scripts through `env:`, never `${{ }}` interpolation into a `run:` block.
+- `python3 -m unittest discover -s tests -v`, the behaviour tests for the helper scripts,
+  the order of the publish steps and the pins of the audit. The workflow tests parse the
+  files with Ruby's standard YAML library, which the runner image ships (Python's has
+  none); without `ruby` they fail rather than skip.
+- **actionlint** (which also runs shellcheck over every `run:` block), pinned by digest, and
+  **zizmor**, a security audit of workflows and composite actions, both through the local
+  [`workflow-audit`](.github/actions/workflow-audit/) action, so a change to the audit is
+  audited by itself. Policy:
+  [`zizmor.yml`](.github/actions/workflow-audit/zizmor.yml). Inputs, secrets and the actor
+  reach scripts through `env:`, never `${{ }}` interpolation into a `run:` block.
 - A check that every internal action ref points at one version.
 
 ## Cutting a release

@@ -1,0 +1,50 @@
+name: workflow-audit
+
+# actionlint and zizmor over the caller's workflows and composite actions: the job that
+# used to be copied into every repo. Read-only, and the checkout keeps no credential.
+#
+# Callers grant exactly:
+#   permissions:
+#     contents: read
+#
+# `zizmor-config` names a policy file in the caller's repo; empty uses the policy that
+# ships with the audit action (third-party actions pinned by full commit SHA).
+
+on:
+  workflow_call:
+    inputs:
+      zizmor-config:
+        description: >-
+          Path, from the repo root, of the zizmor policy file. Empty (default) uses the
+          policy that ships with the audit action.
+        required: false
+        type: string
+        default: ""
+      collect:
+        description: >-
+          Which inputs zizmor collects: default, all, workflows, actions or dependabot.
+        required: false
+        type: string
+        default: default
+
+# Default deny; the job below opts back into exactly what it needs.
+permissions: {}
+
+jobs:
+  audit:
+    name: Audit workflows
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out ${{ github.repository }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false   # the audit never pushes; keep the token out of .git/config
+
+      - name: Audit workflows and actions
+        uses: cgf-platform/shared-workflows/.github/actions/workflow-audit@v4.1.0
+        with:
+          zizmor-config: ${{ inputs.zizmor-config }}
+          collect: ${{ inputs.collect }}

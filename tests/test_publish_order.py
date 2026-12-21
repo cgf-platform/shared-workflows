@@ -19,9 +19,8 @@ Limits: the test reads workflow files, not what runs. A script from the caller's
 shows, and a registry write in a form not listed goes unseen; the late registry login
 is the only, partial, defence there.
 
-The workflows are parsed with Ruby's standard YAML library (Psych, on libyaml). Python's
-standard library has no YAML parser, CI runs these tests on the runner's bare Python,
-and the GitHub runner image ships Ruby. Without `ruby` the tests fail; they never skip.
+The workflows are parsed with Ruby's standard YAML library (Psych, on libyaml), through
+yaml_helpers.py. Without `ruby` the tests fail; they never skip.
 
 Run from the repo root:  python3 -m unittest discover -s tests -v
 """
@@ -29,16 +28,14 @@ Run from the repo root:  python3 -m unittest discover -s tests -v
 from __future__ import annotations
 
 import copy
-import functools
-import json
 import re
 import subprocess
 import unittest
-from pathlib import Path
 from typing import Callable
 from unittest import mock
 
-WORKFLOWS = Path(__file__).resolve().parents[1] / ".github/workflows"
+from yaml_helpers import parse_yaml, read, read_text
+
 SERVICE_PUBLISH = "service-publish.yml"
 DOCKER_PUBLISH = "docker-publish.yml"
 PUBLISH_WORKFLOWS = (SERVICE_PUBLISH, DOCKER_PUBLISH)
@@ -81,43 +78,6 @@ GUARD_PARTS = (
 )
 # A status function in `if:` lets a step run after an earlier step has failed.
 RUNS_AFTER_FAILURE = re.compile(r"\b(?:always|failure|cancelled)\s*\(")
-YAML_TO_JSON = "print JSON.generate(YAML.safe_load(STDIN.read, aliases: true))"
-
-
-def parse_yaml(text: str) -> object:
-    try:
-        completed = subprocess.run(
-            ["ruby", "-ryaml", "-rjson", "-e", YAML_TO_JSON],
-            input=text,
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
-        )
-    except FileNotFoundError:
-        raise RuntimeError(
-            "These tests need Ruby on PATH: they parse the workflows with Ruby's standard "
-            "YAML library (Psych), because Python's standard library has no YAML parser and "
-            "CI runs them on the runner's bare Python. The GitHub runner image ships Ruby; "
-            "install it locally to run them. They fail rather than skip without it."
-        ) from None
-    if completed.returncode != 0:
-        raise ValueError(f"not valid YAML: {completed.stderr.strip()}")
-    return json.loads(completed.stdout)
-
-
-def read_text(name: str) -> str:
-    return (WORKFLOWS / name).read_text(encoding="utf-8")
-
-
-@functools.cache
-def _parsed(name: str) -> str:
-    return json.dumps(parse_yaml(read_text(name)))
-
-
-def read(name: str) -> dict:
-    """The parsed workflow; a fresh copy each time, so a test can edit it freely."""
-    return json.loads(_parsed(name))
 
 
 def steps_of(workflow: object) -> list[dict]:
