@@ -12,9 +12,10 @@ name: app-validate
 #   verify          the caller's own checks (`verify-command`), plus a CycloneDX SBOM when
 #                   `node-version` is set; skipped when `verify-command` is empty
 #   changes         does the pull request touch what the image is built from (`image-paths`)
-#   image           build, record, check, scan, gate; runs on the weekly schedule whatever
-#                   the pull request touched, since new vulnerabilities are published
-#                   without any change to the repository
+#   image           build, record, check, scan, gate; runs on every event but a pull request
+#                   (the weekly schedule, a merge group, a manual run) whatever `changes`
+#                   says, since new vulnerabilities are published without any change to the
+#                   repository
 #   workflow-audit  actionlint and zizmor over the caller's workflows and actions
 #
 # Callers grant exactly:
@@ -48,7 +49,8 @@ on:
           Extended regular expressions, one per line, matched against the pull request's
           changed paths with `grep -E`; the image is built and checked when one matches.
           Write the anchors yourself (`^Dockerfile$`, `^src/`). Blank lines are ignored.
-          Empty (default): the image job always runs. The weekly run ignores it.
+          Empty (default): the image job always runs. Only a pull request reads it: the
+          weekly run, a merge group and a manual run always build and scan the image.
         required: false
         type: string
         default: ""
@@ -200,10 +202,13 @@ jobs:
   image:
     name: Image (build + check + scan)
     needs: [changes]
-    # `changes` is skipped on the weekly run and when no path is listed; `!cancelled()` keeps
-    # that skip from skipping this job too.
+    # `changes` runs on a pull request with paths listed, and nowhere else: it is skipped on
+    # the weekly run, on a merge group, on a manual run and when no path is listed, and says
+    # nothing then. `!cancelled()` keeps that skip from skipping this job too, and only a
+    # pull request that `changes` found to touch no image path skips the scan: a scan that
+    # does not run must never look like a scan that passed.
     if: >-
-      ${{ !cancelled() && (github.event_name == 'schedule' || inputs.image-paths == ''
+      ${{ !cancelled() && (github.event_name != 'pull_request' || inputs.image-paths == ''
       || needs.changes.outputs.image == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15

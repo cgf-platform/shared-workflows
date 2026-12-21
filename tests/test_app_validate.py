@@ -5,8 +5,9 @@ image fails in the pull request and not after the merge. It has four jobs: `veri
 caller's verify command, plus a CycloneDX SBOM when a Node version is given), `changes`
 (does the pull request touch what the image is built from), `image` (build, check, scan,
 gate) and `workflow-audit`. What is pinned here, on the parsed workflow, is:
-- the image job runs on the weekly schedule whatever `changes` says, and without
-  `image-paths` it always runs; a pull request that touches no image path skips it;
+- the image job runs on every event but a pull request (the weekly schedule, a merge group,
+  a manual run) whatever `changes` says, and without `image-paths` it always runs; only a
+  pull request that touches no image path skips it;
 - the image is built, recorded, checked, scanned and gated in that order, the scan and the
   gate carry no `if:`, and nothing writes to a registry: no push, no login, no
   `packages: write`;
@@ -353,6 +354,33 @@ class ImageJobTest(unittest.TestCase):
                     )
 
                     self.assertIs(True, evaluate(self.condition(), ctx))
+
+    def test_image_job_runs_on_a_merge_group_and_on_a_manual_run(self) -> None:
+        # `changes` runs on a pull request only, so on these events it is skipped and says
+        # nothing: skipping the scan then would be a green check for a scan that never ran.
+        for event in ("merge_group", "workflow_dispatch", "push"):
+            for image_paths in ("", "^Dockerfile$\n^src/"):
+                for changes_image in ("", "true", "false"):
+                    with self.subTest(event=event, image_paths=image_paths, changes=changes_image):
+                        ctx = context(event, image_paths=image_paths, changes_image=changes_image)
+
+                        self.assertIs(True, evaluate(self.condition(), ctx))
+
+    def test_a_cancelled_merge_group_or_manual_run_does_not_start_the_image_job(self) -> None:
+        for event in ("merge_group", "workflow_dispatch"):
+            with self.subTest(event):
+                self.assertIs(False, evaluate(self.condition(), context(event), cancelled=True))
+
+    def test_only_a_pull_request_can_skip_the_image_job(self) -> None:
+        skipped = [
+            event
+            for event in ("pull_request", "merge_group", "workflow_dispatch", "push", "schedule")
+            if evaluate(
+                self.condition(), context(event, image_paths="^Dockerfile$", changes_image="false")
+            ) is False
+        ]
+
+        self.assertEqual(["pull_request"], skipped)
 
     def test_image_job_always_runs_without_image_paths(self) -> None:
         ctx = context("pull_request", image_paths="")
