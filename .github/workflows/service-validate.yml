@@ -23,6 +23,11 @@ name: service-validate
 # GitHub withholds secrets from fork PRs, which fall back to GITHUB_TOKEN. Never
 # call this workflow from a `pull_request_target` trigger.
 #
+# Beside the build, the workflow audit (actionlint and zizmor) runs over the caller's own
+# workflows and actions, so no product repo keeps a copy of that job. It asks for
+# `contents: read` only, which the grant below already covers, so a fork pull request can
+# start it.
+#
 # Callers must grant exactly:
 #   permissions:
 #     contents: read
@@ -62,6 +67,13 @@ on:
         required: false
         type: number
         default: 30
+      zizmor-config:
+        description: >-
+          Path, from the repo root, of the zizmor policy file for the workflow audit.
+          Empty (default) uses the policy that ships with the audit action.
+        required: false
+        type: string
+        default: ""
 
 concurrency:
   group: validate-${{ inputs.service-name }}-${{ github.ref }}
@@ -106,3 +118,12 @@ jobs:
         uses: cgf-platform/shared-workflows/.github/actions/jvm-report@v4.1.0
         with:
           service-name: ${{ inputs.service-name }}
+
+  # The audit lives in its own reusable workflow so that every pipeline runs the same
+  # tool versions; this job only passes the caller's policy file to it.
+  workflow-audit:
+    permissions:
+      contents: read
+    uses: cgf-platform/shared-workflows/.github/workflows/workflow-audit.yml@v4.1.0
+    with:
+      zizmor-config: ${{ inputs.zizmor-config }}

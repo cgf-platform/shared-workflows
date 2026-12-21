@@ -67,15 +67,16 @@ jobs:
           docker run --rm -v "$PWD:/mnt" -w /mnt
           koalaman/shellcheck@sha256:2097951f02e735b613f4a34de20c40f937a6c8f18ecb170612c88c34517221fb
           scripts/release.sh
-      # Workflows reference their own composite actions by tag. A release rewrites every
-      # ref to one version; a branch may sit at the last release's version, but never at
-      # a mixture, which would silently load an older action from a newer workflow.
-      - name: Check every internal action ref points at one version
+      # Workflows reference their own composite actions and reusable workflows by tag. A
+      # release rewrites every ref to one version; a branch may sit at the last release's
+      # version, but never at a mixture, which would silently load older code from a
+      # newer workflow. The refs matched here are the ones scripts/release.sh matches.
+      - name: Check every internal ref points at one version
         run: |
           set -euo pipefail
-          refs=$(grep -rhoE 'cgf-platform/shared-workflows/\.github/actions/[a-z-]+@v[0-9]+\.[0-9]+\.[0-9]+' .github/workflows | sed 's/.*@//' | sort -u)
+          refs=$(grep -rhoE 'cgf-platform/shared-workflows/\.github/(actions/[a-z-]+|workflows/[a-z-]+\.yml)@v[0-9]+\.[0-9]+\.[0-9]+' .github/workflows | sed 's/.*@//' | sort -u)
           if [ "$(printf '%s\n' "$refs" | grep -c .)" -ne 1 ]; then
-            echo "::error title=Mixed internal refs::Internal action refs span several versions:"
+            echo "::error title=Mixed internal refs::Internal action and workflow refs span several versions:"
             printf '%s\n' "$refs"
             exit 1
           fi

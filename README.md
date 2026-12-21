@@ -215,7 +215,11 @@ setting. GitHub documents deletion with the `GITHUB_TOKEN` as a public preview.
 
 **`service-validate`** — `service-name` (required), `java-version` (empty: read
 `javaVersion` from the service's `gradle.properties`, fall back to `21`),
-`timeout-minutes` (`30`). Secrets (optional, read-only): `GPR_USER`, `GPR_KEY`.
+`timeout-minutes` (`30`), `zizmor-config` (empty: the default policy of `workflow-audit`,
+below; otherwise a path in the caller's repo). Secrets (optional, read-only): `GPR_USER`,
+`GPR_KEY`. Besides the build, it runs `workflow-audit` (below) over the caller's own
+workflows and actions, so a service no longer keeps a copy of that job; the audit asks for
+`contents: read`, already part of the grant.
 
 **`service-release`** — `image-name` (required), `version` (required),
 `java-version` (empty, as above), `severity-cutoff` (`high`),
@@ -376,7 +380,7 @@ moving `v2` alias — a moving tag is `@master` with better manners.
     validate-release-version/ strict semver check + "release must be new", env-only
     workflow-audit/           actionlint + zizmor over the checkout, with the default zizmor policy
   workflows/
-    service-validate.yml      PR build, no write scope
+    service-validate.yml      PR build and workflow audit, no write scope
     service-release.yml       build once, scan, SBOM, publish, GitHub Release
     service-promote.yml       write a released digest to the deploy ledger (staging or prod)
     docker-release.yml        the same release flow for Dockerfile apps
@@ -388,7 +392,7 @@ moving `v2` alias — a moving tag is `@master` with better manners.
     library-publish.yml       manual versioned publish of a Gradle library
     workflow-audit.yml        actionlint + zizmor over the caller's workflows and actions
     ci.yml                    this repo's own CI (not reusable)
-tests/                        behaviour tests for the helper scripts, the publish order, the audit
+tests/                        behaviour tests: helper scripts, publish order, audit, validate paths, release refs
 ```
 
 Composite actions are referenced as `cgf-platform/shared-workflows/.github/actions/<name>@<tag>`,
@@ -409,16 +413,18 @@ Every service runs code from here, so a mistake in a workflow is a fleet-wide
 incident. [`ci.yml`](.github/workflows/ci.yml) runs on every pull request:
 
 - `python3 -m unittest discover -s tests -v`, the behaviour tests for the helper scripts,
-  the order of the publish steps and the pins of the audit. The workflow tests parse the
-  files with Ruby's standard YAML library, which the runner image ships (Python's has
-  none); without `ruby` they fail rather than skip.
+  the order of the publish steps, the pins of the audit, the read-only validate paths and
+  the release script's refs. The workflow tests parse the files with Ruby's standard YAML
+  library, which the runner image ships (Python's has none); without `ruby` they fail
+  rather than skip.
 - **actionlint** (which also runs shellcheck over every `run:` block), pinned by digest, and
   **zizmor**, a security audit of workflows and composite actions, both through the local
   [`workflow-audit`](.github/actions/workflow-audit/) action, so a change to the audit is
   audited by itself. Policy:
   [`zizmor.yml`](.github/actions/workflow-audit/zizmor.yml). Inputs, secrets and the actor
   reach scripts through `env:`, never `${{ }}` interpolation into a `run:` block.
-- A check that every internal action ref points at one version.
+- A check that every internal ref, to a composite action or to a reusable workflow, points
+  at one version.
 
 ## Cutting a release
 
@@ -427,10 +433,10 @@ incident. [`ci.yml`](.github/workflows/ci.yml) runs on every pull request:
 ./scripts/release.sh v3.10.0 --check  # verify only
 ```
 
-The reusable workflows reference their own composite actions by tag, and GitHub
-allows no expressions in `uses:`. So a release must rewrite those references, and
-forgetting means the new workflow silently loads the *previous* release's
-actions — a failure with no error message. The script does the rewrite, proves it
+The reusable workflows reference their own composite actions and reusable workflows by
+tag, and GitHub allows no expressions in `uses:`. So a release must rewrite those
+references, and forgetting means the new workflow silently loads the *previous* release's
+code — a failure with no error message. The script does the rewrite, proves it
 landed, then tags. Do not tag by hand.
 
 ## Versioning
