@@ -20,10 +20,24 @@ Today the fleet has drifted into two shapes:
   (`service-publish`), lets Argo CD Image Updater pull the digest into development, and will release
   by retagging a digest that already ran. The second is the `platform-gitops` model; the Batio design
   itself lists "two ways on one platform" as an anti-goal.
-- **Generic checks copied into product repos.** Batio's three repos each carry their own workflow
-  audit (actionlint, zizmor) and source scan (Trivy); `batio-app` carries a 120-line pull-request
-  image build and scan. Dineroo has none of them.
+- **Generic checks copied instead of shared.** The same actionlint and zizmor job is copied in this
+  repo's `ci.yml`, in `platform-automation`'s `ci.yml` and in Batio's three repos. Batio also runs a
+  Trivy source scan of its own, and `batio-app` a 120-line pull-request image build and scan.
+- **Batio is outside the fleet Renovate.** `platform-automation` runs Renovate for `cgf-platform`
+  and `cgf-studio` only; Batio's repos carry a `renovate.json` but no `cgf-managed` topic, and
+  Renovate has never opened a pull request there. Its OSV vulnerability alerts therefore miss Batio,
+  which is why Batio added Trivy.
 - **No fleet alignment.** One Dineroo repo calls v3.11.0 and v4.0.1 at once.
+
+### 1.1 What already exists and is reused, not rebuilt
+
+| Need | Already in place | This design |
+| --- | --- | --- |
+| Dependency updates and known-vulnerable dependencies | Fleet Renovate in `platform-automation` (`osvVulnerabilityAlerts: true`, majors on dashboard approval, nothing auto-merged) | Extended to `cgf-dsi`; no new dependency scanner |
+| Workflow audit | actionlint + zizmor, copied in three places | Extracted once into a reusable workflow |
+| Image vulnerability gate, exceptions, SBOM on publish | `vulnerability-gate`, `.github/vulnerability-exceptions.json`, `anchore/sbom-action` in the publish workflows | Reused as they are; the gate fails closed |
+| Guard and registry cleanup | `main-guard`, `registry-cleanup` (v4.1.0) | Unchanged |
+| Signing, admission policy, secret scanning | Planned in `platform-gitops` roadmap §4.5 "Supply chain" (cosign in the reusable workflow, Kyverno, gitleaks) | The CI half of signing is done now (§7.2, §9); Kyverno and gitleaks stay in §4.5 |
 
 ## 2. Goals
 
@@ -35,13 +49,15 @@ Today the fleet has drifted into two shapes:
    | Publish | push to `main` | `service-publish` | `docker-publish` |
    | Release | human, `X.Y.Z` | `image-release` (new, kind-agnostic) | `image-release` |
 
-2. **Every generic check lives once, in this repo**, inside the path: workflow audit, dependency
-   scan, image scan before any push (pull request included), main guard, registry cleanup.
+2. **Every generic check lives once**, inside the path: workflow audit, image scan before any push
+   (pull request included), main guard, registry cleanup. Dependency vulnerabilities stay with the
+   fleet Renovate's OSV alerts.
 3. **Short callers.** A product workflow is a call plus its product-specific jobs; target ≤ 30 lines
    per file before product jobs.
 4. **Delivery is pulled by the cluster** (Argo CD, Image Updater). CI holds no cluster access and no
    write access to `platform-gitops`.
-5. **The platform version is aligned across the fleet** by the fleet Renovate (ADR-007).
+5. **The platform version and the dependencies are kept current across the fleet** by the fleet
+   Renovate (ADR-007), extended to `cgf-dsi`.
 6. **The workflow findings of Batio's ADR-050 (6 to 11) are closed**, and the build image is pinned
    (finding 3).
 
@@ -54,6 +70,10 @@ Today the fleet has drifted into two shapes:
   production cluster.
 - Verifying signatures at admission in the cluster (Kyverno or equivalent): platform phase 5. Signing
   and verifying at release are in scope (§7.2, §7.3).
+- A new dependency scanner: the fleet Renovate's OSV alerts cover it. Accepted cost: a vulnerable
+  dependency added by a pull request of a JVM service is blocked at publication on `main` (the image
+  gate), not before the merge.
+- Secret scanning (gitleaks) and the admission policy (Kyverno): roadmap §4.5.
 - Mobile CI (`dineroo_mobile`).
 - Moving Dineroo's services now: each moves when it arrives on `platform-gitops`.
 - Self-hosted runners: only past 60 % of the minutes quota, by a platform ADR.
@@ -90,27 +110,28 @@ Today the fleet has drifted into two shapes:
 
 ### 7.1 Validate
 
-**`service-validate`** keeps its build-and-test job and gains two jobs, both also callable alone:
+**`service-validate`** keeps its build-and-test job and gains one job:
 
-- **`workflow-audit.yml`** (new): actionlint (pinned by digest; it runs shellcheck over every `run:`)
-  and zizmor, offline audits, findings as annotations. Policy: a default in this repo; a caller may
-  pass `zizmor-config` to point at its own file.
-- **`dependency-scan.yml`** (new): scans the checked-out repository's lockfiles with **Grype**, the
-  scanner the publish stage already uses, and reports through the **same vulnerability gate and the
-  same exceptions file** (`.github/vulnerability-exceptions.json`). One scanner, one gate, one place
-  to accept a finding. It replaces the per-repo Trivy jobs.
+- **`workflow-audit.yml`**: the actionlint and zizmor job that already exists in three places,
+  extracted once (actionlint pinned by digest, which runs shellcheck over every `run:`; zizmor with
+  offline audits, findings as annotations). Policy: today's `.github/zizmor.yml` of this repo becomes
+  the default; a caller may pass `zizmor-config` to point at its own file. This repo's `ci.yml` and
+  `platform-automation`'s `ci.yml` call it instead of their copies.
+
+Batio's Trivy jobs are removed: once Batio's repos are under the fleet Renovate, its OSV alerts do
+that work, as they do for Dineroo.
 
 **`app-validate`** (new) does for a `Dockerfile` app what `docker-publish` does on `main`, without
 pushing: build the image once, run the caller's `image-check` script, scan, gate. It also runs the
-workflow audit and dependency scan. An `image-paths` input lists the files that change the image; when
+workflow audit. An `image-paths` input lists the files that change the image; when
 a pull request touches none of them, the image job is skipped (today's `changes` job in `batio-app`).
 It closes ADR-050 finding 10.
 
 A product's own build (`npm run verify` for an app) stays the product's: `app-validate` takes a
 `verify-command` input rather than knowing the stack.
 
-**Weekly rescan.** A reusable workflow cannot carry a `schedule`, so the caller keeps
-`schedule: - cron: "0 5 * * 1"` next to `pull_request`; the path runs the scans on both.
+**Weekly rescan.** A reusable workflow cannot carry a `schedule`, so a container app's caller keeps
+`schedule: - cron: "0 5 * * 1"` next to `pull_request`; `app-validate` then rescans the image.
 
 ### 7.2 Publish
 
@@ -126,7 +147,8 @@ image ID, digest as output, `main-<sha>` plus the `main` alias). Changes:
   builds of one commit produce the same image. Closes finding 3 at the CI end; `build-conventions`
   carries the same pin.
 - **JRE check**: `image-facts` learns the current Paketo layer layout. Closes finding 8.
-- **Keyless signing** (cosign, Sigstore public instance), in the push job only, after the push:
+- **Keyless signing** (cosign, Sigstore public instance), the CI half of roadmap §4.5 brought
+  forward, in the push job only, after the push:
   `cosign sign` on the digest, and `cosign attest` for the SBOM and the build provenance. The push
   job alone gets `id-token: write`; no pull request ever does. A signing failure fails the
   publication, after retries: an unsigned image would not pass the release anyway. GitHub's own
@@ -175,6 +197,10 @@ Each product records its product-specific jobs in its own architecture decision 
 
 - **v5.0.0**: the paths. Major, because `service-validate` gains checks that can fail a pull request
   that passes today, and the gate becomes fail-closed. The deprecated workflows remain in v5.
+- **The fleet Renovate reaches `cgf-dsi`** before Batio drops Trivy: `platform-automation` adds
+  `cgf-dsi` to its organisations, the fleet App is installed there on Batio's repos, and those repos
+  get the `cgf-managed` topic. Their `renovate.json` shrinks to what is specific to Batio: the shared
+  policy already brings `config:recommended`, digest pinning and the tag pin of this repo.
 - **Batio** moves first, in one pull request per repo, each proving the path on a fork pull request.
 - **Dineroo**: the fleet Renovate opens the v5 bump; ADR-007 requires dashboard approval for a major,
   so nothing moves without a person. A service may adopt v5 validate before it moves its delivery.
@@ -187,7 +213,9 @@ Each product records its product-specific jobs in its own architecture decision 
 - Every image published on `main` carries a keyless signature and an SBOM attestation; `image-release`
   refuses an unsigned digest and one signed by any other identity (tests in `tests/`).
 
-- Each generic check exists once, in this repo, with tests in `tests/` like the existing actions.
+- Each generic check exists once, in this repo, with tests in `tests/` like the existing actions;
+  this repo and `platform-automation` call `workflow-audit` instead of their copies.
+- The fleet Renovate has opened its "Dependency updates" dashboard in each of Batio's repos.
 - `batio-api`, `batio-app`, `batio-contract`: every job is a call to this repo or carries
   `# Product-specific`; no copied audit or scan remains.
 - A pull request from a fork to `batio-api` and to `batio-app` is green end to end, and the run's
@@ -210,8 +238,8 @@ Each product records its product-specific jobs in its own architecture decision 
 
 ## 10. Calls made in this design (check them)
 
-- Grype replaces Trivy for the dependency scan, so one scanner and one gate serve every stage
-  (to confirm in the first task: Syft catalogues `gradle.lockfile` and `package-lock.json`).
+- No dependency scanner of our own: the fleet Renovate's OSV alerts, extended to `cgf-dsi`
+  (porteur's review, 21/12/2026: improve what exists, do not rebuild it).
 - `app-validate` runs the product's `verify-command` instead of knowing Node.
 - The push job receives the image as an OCI archive artifact, kept 1 day and deleted after the push:
   on the free plan, artifacts and packages share one storage quota.
