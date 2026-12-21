@@ -122,16 +122,19 @@ hand-over artifact. A caller that grants less fails at startup. Each workflow ha
 jobs. `build` holds `contents: read` and `packages: read` and no registry login: the
 caller's Gradle build, Dockerfile and image check run there, and the read-only `GPR_*`
 pair is given to that job only. It hands the scanned image over as a run artifact
-(`image-<run id>-<attempt>`, one day) and records its ID. `push` holds the write scopes
-and no secret of the caller, and runs none of the caller's code: it loads the artifact,
-refuses to log in unless the loaded image has the recorded ID, pushes, moves `main`, and
-deletes the artifact. What is isolated is the registry credential: nothing the caller's
+(`image-<run id>-<attempt>`, one day), reports the artifact's ID, and records the image
+ID. `push` holds the write scopes and no secret of the caller, and runs none of the
+caller's code: it loads the artifact, refuses to log in unless the loaded image has the
+recorded ID, pushes, moves `main`, and deletes the artifact. What is isolated is the registry credential: nothing the caller's
 code starts can read it, because it exists only in a job that code never runs in. The
 build job still decides what is scanned; the ID check catches an archive that is not the
 image it recorded, not a compromised build job.
 
-Re-run all jobs of a failed publication rather than only the failed ones: the push job
-looks for the artifact its own attempt number names, so re-running it alone finds none.
+"Re-run failed jobs" works on a failed publication: the push job downloads the artifact
+by the ID the build job reported, which holds for the whole run, not by its name (the name
+carries the attempt number, which a re-run increments). The artifact is deleted by the
+push job's last step, so a push that failed part-way can be re-run until the artifact
+expires, one day after the build.
 
 Both use the GitHub Actions cache (Gradle's, Buildx's `type=gha`). The cache is safe
 only while no workflow that runs with the default branch's cache scope

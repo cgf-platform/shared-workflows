@@ -15,8 +15,11 @@ tests. What is pinned here, on the parsed workflows, is:
 - in `push`, the download, the load that checks the image ID, the login, the push and the
   `main` alias each exist once, in that order; only the push and then the alias write to
   the registry, in the forms listed at RUN_REGISTRY_WRITE; the push re-reads the image ID
-  and refuses one that differs from the recorded ID; the hand-over artifact is deleted last;
-- the hand-over artifact is named for the run and its attempt, and kept one day.
+  and refuses one that differs from the recorded ID; the hand-over artifact is deleted
+  last, so that "Re-run failed jobs" of the push job still finds it;
+- the hand-over artifact is named for the run and its attempt, kept one day, and found by
+  the push job through the ID the build job reported, not through its name (the attempt
+  number in the name changes on a re-run of the push job alone).
 No linter checks these: swap two steps, drop the `needs:`, or put an `if:` on the gate, and
 actionlint, zizmor and the helpers' own tests all stay green while an unscanned image is
 pushed.
@@ -73,6 +76,7 @@ DELETE_ID = "delete-handover"
 IMAGE_CHECK_ID = "image-check"
 HANDOVER_NAME = "image-${{ github.run_id }}-${{ github.run_attempt }}"
 RECORDED_IMAGE_ID = "${{ needs.build.outputs.image-id }}"
+RECORDED_ARTIFACT_ID = "${{ needs.build.outputs.artifact-id }}"
 BUILDER_DEFAULT = re.compile(
     r"paketobuildpacks/builder-noble-java-tiny(?::[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}"
 )
@@ -369,6 +373,11 @@ def push_steps_problems(steps: list[dict]) -> list[str]:
             (alias, delete, "the hand-over is deleted only once the image is published"),
         ),
     )
+    if delete != len(steps) - 1:
+        problems.append(
+            f"'{label(steps[delete])}' must be the last step: a re-run of the push job after "
+            "a failure needs the hand-over artifact until everything has succeeded"
+        )
     problems += not_stopping(steps, (download, load, login, push, alias))
 
     if not loads_and_checks_the_image_id(steps[load]):
@@ -621,16 +630,32 @@ class PublishJobsTest(unittest.TestCase):
     def test_artifact_name_is_run_unique(self) -> None:
         for name in PUBLISH_WORKFLOWS:
             with self.subTest(name):
-                workflow = read(name)
-                upload = steps_of(workflow, BUILD_JOB)
+                upload = steps_of(read(name), BUILD_JOB)
                 upload = upload[index_of(upload, is_handover)]
-                download = steps_of(workflow, PUSH_JOB)
-                download = download[index_of(download, is_download)]
 
                 self.assertEqual(HANDOVER_NAME, upload["with"]["name"])
-                self.assertEqual(HANDOVER_NAME, download["with"]["name"])
                 self.assertEqual("1", str(upload["with"]["retention-days"]))
                 self.assertEqual("error", upload["with"]["if-no-files-found"])
+
+    def test_push_job_downloads_the_artifact_by_the_id_the_build_reported(self) -> None:
+        # By name would break "Re-run failed jobs": the name carries run_attempt, which
+        # that re-run increments although the build job, and its upload, is not re-run.
+        for name in PUBLISH_WORKFLOWS:
+            with self.subTest(name):
+                steps = steps_of(read(name), PUSH_JOB)
+                download = steps[index_of(steps, is_download)]
+                delete = steps[index_of(steps, is_delete)]
+
+                self.assertEqual(RECORDED_ARTIFACT_ID, download["with"]["artifact-ids"])
+                self.assertNotIn("name", download["with"])
+                self.assertEqual(RECORDED_ARTIFACT_ID, delete["env"]["ARTIFACT_ID"])
+
+    def test_the_handover_is_deleted_last_so_a_rerun_of_the_push_job_finds_it(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            with self.subTest(name):
+                steps = steps_of(read(name), PUSH_JOB)
+
+                self.assertEqual(len(steps) - 1, index_of(steps, is_delete))
 
     def test_the_image_is_saved_as_a_gzip_archive_before_it_is_handed_over(self) -> None:
         save_command = r'docker save "\$IMAGE:\$TAG" \| gzip > "\$RUNNER_TEMP/image\.tar\.gz"'
@@ -655,9 +680,7 @@ class PublishJobsTest(unittest.TestCase):
                 script = shell_code(delete["run"])
 
                 self.assertGreater(index_of(steps, is_delete), index_of(steps, is_main_alias))
-                self.assertEqual(
-                    "${{ needs.build.outputs.artifact-id }}", delete["env"]["ARTIFACT_ID"]
-                )
+                self.assertEqual(RECORDED_ARTIFACT_ID, delete["env"]["ARTIFACT_ID"])
                 self.assertEqual("${{ github.token }}", delete["env"]["GH_TOKEN"])
                 self.assertRegex(script, delete_command)
                 # A failed delete is a warning: the artifact expires after one day anyway.
@@ -886,6 +909,14 @@ class OrderCheckCatchesMistakesTest(unittest.TestCase):
                     swapped(read(name), is_main_alias, is_delete),
                     "deleted only once the image is published",
                 )
+
+    def test_a_step_after_the_delete_is_caught(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            with self.subTest(name):
+                workflow = read(name)
+                steps_of(workflow, PUSH_JOB).append({"name": "Sign", "run": "echo sign"})
+
+                self.assert_caught(workflow, "must be the last step")
 
     def test_image_id_recorded_after_the_scan_is_caught(self) -> None:
         for name in PUBLISH_WORKFLOWS:
