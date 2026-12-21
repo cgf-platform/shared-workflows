@@ -1,0 +1,62 @@
+name: Verify signature
+description: >-
+  Verifies that an image digest carries the keyless cosign signature, and the SPDX SBOM
+  attestation, of the platform publish workflow: that workflow at a release tag of the given
+  major, run for the given repository on a push to main. The identity is exact and lives in
+  policy.py beside this action, with its tests, so that no product writes its own. Fails
+  when the digest has no such signature or attestation, or when an input is refused (a tag
+  instead of a digest, a wildcard repository, a workflow that does not publish). The caller
+  logs in to ghcr.io first, with a token that can read the package; this action takes no
+  credential.
+
+inputs:
+  image:
+    description: The image to verify by digest, `ghcr.io/<owner>/<name>@sha256:<64 hex digits>`; never a tag
+    required: true
+  repository:
+    description: The repository whose publication signed the image, `cgf-dsi/<name>` or `cgf-studio/<name>`
+    required: true
+  publish-workflow:
+    description: The platform workflow that published it, `service-publish` or `docker-publish`
+    required: true
+  major:
+    description: The major version of the platform workflows that signed it
+    required: false
+    default: "5"
+
+runs:
+  using: composite
+  steps:
+    # The same installer and cosign version as the publish workflows' push job
+    # (tests/test_signature_policy.py keeps the pins together).
+    - name: Install cosign
+      uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      with:
+        cosign-release: v3.1.7
+
+    # The policy prints one flag per line. They are read into an array and passed to cosign
+    # as separate, quoted arguments, never through word splitting. Its stderr is merged so
+    # that a refusal reaches the error annotation; on success it writes nothing there.
+    # verify-attestation prints the attestation, which is the whole SBOM, so its stdout is
+    # dropped; its verdict is the exit status, and cosign's summary goes to stderr.
+    - name: Verify the signature and the SBOM attestation
+      id: verify
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        REPOSITORY: ${{ inputs.repository }}
+        PUBLISH_WORKFLOW: ${{ inputs.publish-workflow }}
+        MAJOR: ${{ inputs.major }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        if ! policy_output=$(python3 -I "$ACTION_PATH/policy.py" 2>&1); then
+          echo "::error title=Signature policy::$policy_output"
+          exit 1
+        fi
+        flags=()
+        while IFS= read -r flag; do
+          flags+=("$flag")
+        done <<< "$policy_output"
+        cosign verify "${flags[@]}" "$IMAGE"
+        cosign verify-attestation --type spdxjson "${flags[@]}" "$IMAGE" > /dev/null

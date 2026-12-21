@@ -117,24 +117,47 @@ then push it as `main-<sha>` and move the `main` alias. They expose `image` and
 
 The caller grants all four permissions above, as the ceiling of the called workflow's
 jobs: `packages: write` pushes, `id-token: write` is for the keyless signing of the
-pushed digest (the push job only), and `actions: write` lets the push job delete the
-hand-over artifact. A caller that grants less fails at startup. Each workflow has two
-jobs. `build` holds `contents: read` and `packages: read` and no registry login: the
-caller's Gradle build, Dockerfile and image check run there, and the read-only `GPR_*`
-pair is given to that job only. It hands the scanned image over as a run artifact
-(`image-<run id>-<attempt>`, one day), reports the artifact's ID, and records the image
-ID. `push` holds the write scopes and no secret of the caller, and runs none of the
-caller's code: it loads the artifact, refuses to log in unless the loaded image has the
-recorded ID, pushes, moves `main`, and deletes the artifact. What is isolated is the registry credential: nothing the caller's
-code starts can read it, because it exists only in a job that code never runs in. The
-build job still decides what is scanned; the ID check catches an archive that is not the
-image it recorded, not a compromised build job.
+pushed digest and the attestation of its SBOM (the push job only), and `actions: write`
+lets the push job delete the hand-over artifact. A caller that grants less fails at
+startup. Each workflow has two jobs. `build` holds `contents: read` and `packages: read`
+and no registry login: the caller's Gradle build, Dockerfile and image check run there,
+and the read-only `GPR_*` pair is given to that job only. It hands the scanned image over
+as a run artifact (`image-<run id>-<attempt>`, one day), reports the artifact's ID, and
+records the image ID. It also generates the SBOM of that image (SPDX JSON), keeps it as
+the artifact `sbom-<image-name>.spdx.json` for 7 days, and reports its ID. `push` holds
+the write scopes and no secret of the caller, and runs none of the caller's code: it
+loads the artifact, refuses to log in unless the loaded image has the recorded ID,
+pushes, moves `main`, signs the pushed digest, attests the SBOM to it, and deletes the
+image's artifact (not the SBOM's). What is isolated is the registry credential: nothing
+the caller's code starts can read it, because it exists only in a job that code never runs
+in. The build job still decides what is scanned; the ID check catches an archive that is
+not the image it recorded, not a compromised build job.
 
-"Re-run failed jobs" works on a failed publication: the push job downloads the artifact
-by the ID the build job reported, which holds for the whole run, not by its name (the name
-carries the attempt number, which a re-run increments). The artifact is deleted by the
-push job's last step, so a push that failed part-way can be re-run until the artifact
-expires, one day after the build.
+Every published digest is signed with cosign, keyless, and carries its SBOM as a signed
+SPDX attestation. There is no signing key to store, leak or rotate: the push job's OIDC
+token buys a short-lived certificate from Sigstore's public Fulcio. The cost is public and
+permanent: each signature and each attestation is an entry in Sigstore's public
+transparency log (Rekor), carrying the organisation and repository names, the workflow
+path, the branch, the commit SHA and the time of publication. The images and the code stay
+private. Signing runs after the push and the `main` alias, three attempts each; a failure
+fails the job (the image is already published, unsigned; "Re-run failed jobs" signs it),
+and verification refuses an unsigned image. What a signature does not prove is that
+the code is good: review, `main-guard` and SHA pinning stay in place.
+
+To check a digest, call the `verify-signature` action with the digest, the repository that
+published it (`cgf-dsi/<name>` or `cgf-studio/<name>`), the publish workflow
+(`service-publish` or `docker-publish`) and the major (default `5`). It accepts only the
+platform publish workflow at a release tag of that major, for that repository, on a push
+to `main`, issued by GitHub's OIDC provider: an exact identity, not "any workflow of the
+organisation", which would let any workflow sign an image that passes. The policy is
+`.github/actions/verify-signature/policy.py`, with its tests, so that no product writes its
+own. The caller logs in to `ghcr.io` first; the action takes no credential.
+
+"Re-run failed jobs" works on a failed publication, a signing failure included: the push
+job downloads the artifacts by the IDs the build job reported, which hold for the whole
+run, not by name (the name carries the attempt number, which a re-run increments). The
+image's artifact is deleted by the push job's last step, so a push that failed part-way
+can be re-run until the artifact expires, one day after the build.
 
 Both use the GitHub Actions cache (Gradle's, Buildx's `type=gha`). The cache is safe
 only while no workflow that runs with the default branch's cache scope
@@ -447,6 +470,7 @@ moving `v2` alias — a moving tag is `@master` with better manners.
     main-guard/               classifies pushed commits, opens a `main-guard` issue per bad one
     registry-cleanup/         deletes old main-* package versions, keeps what may deploy
     validate-release-version/ strict semver check + "release must be new", env-only
+    verify-signature/         exact-identity check of a digest's cosign signature and SBOM attestation
     workflow-audit/           actionlint + zizmor over the checkout, with the default zizmor policy
   workflows/
     service-validate.yml      PR build and workflow audit, no write scope

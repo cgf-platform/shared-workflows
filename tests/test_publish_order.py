@@ -12,11 +12,18 @@ tests. What is pinned here, on the parsed workflows, is:
 - in `build`, the ID record, the scan, the gate and the hand-over each exist once, in that
   order; the scan and the gate carry no `if:`, and nothing from the scan to the hand-over
   has `continue-on-error`; nothing in `build` writes to the registry;
-- in `push`, the download, the load that checks the image ID, the login, the push and the
-  `main` alias each exist once, in that order; only the push and then the alias write to
-  the registry, in the forms listed at RUN_REGISTRY_WRITE; the push re-reads the image ID
-  and refuses one that differs from the recorded ID; the hand-over artifact is deleted
-  last, so that "Re-run failed jobs" of the push job still finds it;
+- in `push`, the download, the load that checks the image ID, the cosign installer, the
+  login, the push, the `main` alias, the signature and the SBOM attestation each exist
+  once, in that order; only the push and then the alias write to the registry, in the forms
+  listed at RUN_REGISTRY_WRITE; the push re-reads the image ID and refuses one that differs
+  from the recorded ID; the signature and the attestation are of the digest the push
+  reported, come after the push and the alias, stop the job when they fail, and cannot be
+  skipped; the hand-over artifact is deleted last, so that "Re-run failed jobs" of the push
+  job still finds it;
+- the push job is the only job of the repository that can mint an OIDC token (`id-token:
+  write`), which is what keyless signing needs;
+- the SBOM that is attested is the one the build job generated for the scanned image: it is
+  kept as an artifact for 7 days, never deleted by the push job, and fetched there by ID.
 - the hand-over artifact is named for the run and its attempt, kept one day, and found by
   the push job through the ID the build job reported, not through its name (the attempt
   number in the name changes on a re-run of the push job alone).
@@ -51,7 +58,7 @@ from pathlib import Path
 from typing import Callable
 from unittest import mock
 
-from yaml_helpers import parse_yaml, read, read_text
+from yaml_helpers import WORKFLOWS, parse_yaml, read, read_text
 
 SERVICE_PUBLISH = "service-publish.yml"
 DOCKER_PUBLISH = "docker-publish.yml"
@@ -66,6 +73,8 @@ UPLOAD_ACTION = "actions/upload-artifact@"
 DOWNLOAD_ACTION = "actions/download-artifact@"
 CHECKOUT_ACTION = "actions/checkout@"
 BUILD_ACTION = "docker/build-push-action@"
+SBOM_ACTION = "anchore/sbom-action@"
+COSIGN_INSTALLER = "sigstore/cosign-installer@"
 IMAGE_ID = "image-id"
 SAVE_ID = "save"
 HANDOVER_ID = "handover"
@@ -74,9 +83,15 @@ PUSH_ID = "push"
 MAIN_ALIAS_ID = "tag-main"
 DELETE_ID = "delete-handover"
 IMAGE_CHECK_ID = "image-check"
+SBOM_ID = "sbom"
+SIGN_ID = "sign"
+ATTEST_ID = "attest"
+SBOM_FILE = "${{ runner.temp }}/sbom.spdx.json"
 HANDOVER_NAME = "image-${{ github.run_id }}-${{ github.run_attempt }}"
 RECORDED_IMAGE_ID = "${{ needs.build.outputs.image-id }}"
 RECORDED_ARTIFACT_ID = "${{ needs.build.outputs.artifact-id }}"
+RECORDED_SBOM_ARTIFACT_ID = "${{ needs.build.outputs.sbom-artifact-id }}"
+PUSHED_DIGEST = "${{ steps.push.outputs.digest }}"
 BUILDER_DEFAULT = re.compile(
     r"paketobuildpacks/builder-noble-java-tiny(?::[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}"
 )
@@ -159,6 +174,13 @@ def workflow_call(workflow: dict) -> dict:
     return (workflow.get("on") or workflow["true"])["workflow_call"]
 
 
+def grants_id_token(permissions: object) -> bool:
+    """Whether a `permissions:` value lets the job mint an OIDC token."""
+    if isinstance(permissions, dict):
+        return str(permissions.get("id-token")) == "write"
+    return permissions == "write-all"
+
+
 def label(step: dict) -> str:
     return str(step.get("name") or step.get("id") or step.get("uses") or "?")
 
@@ -209,6 +231,26 @@ def is_main_alias(step: dict) -> bool:
 
 def is_delete(step: dict) -> bool:
     return step.get("id") == DELETE_ID
+
+
+def is_cosign_install(step: dict) -> bool:
+    return uses(step).startswith(COSIGN_INSTALLER)
+
+
+def is_sign(step: dict) -> bool:
+    return step.get("id") == SIGN_ID
+
+
+def is_attest(step: dict) -> bool:
+    return step.get("id") == ATTEST_ID
+
+
+def is_sbom_generation(step: dict) -> bool:
+    return uses(step).startswith(SBOM_ACTION)
+
+
+def is_sbom_upload(step: dict) -> bool:
+    return step.get("id") == SBOM_ID and uses(step).startswith(UPLOAD_ACTION)
 
 
 def is_set(value: object) -> bool:
@@ -350,11 +392,14 @@ def push_steps_problems(steps: list[dict]) -> list[str]:
     problems: list[str] = []
     download = single_index(steps, "download", is_download, problems)
     load = single_index(steps, f"`id: {LOAD_ID}`", is_load, problems)
+    install = single_index(steps, "cosign installer", is_cosign_install, problems)
     login = single_index(steps, "registry login", is_login, problems)
     push = single_index(steps, f"`id: {PUSH_ID}`", is_push, problems)
     alias = single_index(steps, f"`id: {MAIN_ALIAS_ID}`", is_main_alias, problems)
+    sign = single_index(steps, f"`id: {SIGN_ID}`", is_sign, problems)
+    attest = single_index(steps, f"`id: {ATTEST_ID}`", is_attest, problems)
     delete = single_index(steps, f"`id: {DELETE_ID}`", is_delete, problems)
-    if None in (download, load, login, push, alias, delete):
+    if None in (download, load, install, login, push, alias, sign, attest, delete):
         return problems
 
     writers = writers_in(steps)
@@ -368,9 +413,14 @@ def push_steps_problems(steps: list[dict]) -> list[str]:
         (
             (download, load, "the image is loaded from what was downloaded"),
             (load, login, "the registry credential is written only after the loaded ID is checked"),
+            (install, login, "a tool that cannot be installed must stop the job before the registry is touched"),
             (login, push, "the push needs the registry credential"),
             (push, alias, "`main` only moves to a digest that is already pushed"),
+            (alias, sign, "the signature is of a digest that is pushed and named by `main`"),
+            (alias, attest, "the attestation is of a digest that is pushed and named by `main`"),
             (alias, delete, "the hand-over is deleted only once the image is published"),
+            (sign, delete, "the hand-over is kept until the image is signed, for a re-run"),
+            (attest, delete, "the hand-over is kept until the SBOM is attested, for a re-run"),
         ),
     )
     if delete != len(steps) - 1:
@@ -378,7 +428,14 @@ def push_steps_problems(steps: list[dict]) -> list[str]:
             f"'{label(steps[delete])}' must be the last step: a re-run of the push job after "
             "a failure needs the hand-over artifact until everything has succeeded"
         )
-    problems += not_stopping(steps, (download, load, login, push, alias))
+    problems += not_stopping(steps, (download, load, install, login, push, alias, sign, attest))
+    # A skipped step does not fail the job: a condition on either of these publishes an
+    # image that nothing signed, and the release would only find out later.
+    for index in (sign, attest):
+        if "if" in steps[index]:
+            problems.append(
+                f"'{label(steps[index])}' has an `if:`; skipping it would leave a published image unsigned"
+            )
 
     if not loads_and_checks_the_image_id(steps[load]):
         problems.append(
@@ -408,8 +465,9 @@ def order_violations(workflow: dict) -> list[str]:
     registry writes (see RUN_REGISTRY_WRITE), the login, `if:` on the scan and the gate and
     `continue-on-error` from the scan to the hand-over; in the push job, the steps that must
     exist once each, their order, the registry writes, `continue-on-error`, the loaded-image
-    guard (see LOAD_GUARD_PARTS), the push's image-ID guard (see GUARD_PARTS), and status
-    functions in the `if:` of the push and the alias. An empty list means none was found.
+    guard (see LOAD_GUARD_PARTS), the push's image-ID guard (see GUARD_PARTS), status
+    functions in the `if:` of the push and the alias, and any `if:` on the signature and the
+    attestation. An empty list means none was found.
     """
     jobs = workflow.get("jobs") if isinstance(workflow, dict) else None
     if not isinstance(jobs, dict) or set(jobs) != {BUILD_JOB, PUSH_JOB}:
@@ -646,7 +704,12 @@ class PublishJobsTest(unittest.TestCase):
                 download = steps[index_of(steps, is_download)]
                 delete = steps[index_of(steps, is_delete)]
 
-                self.assertEqual(RECORDED_ARTIFACT_ID, download["with"]["artifact-ids"])
+                # The image's artifact and the SBOM's, one directory (merge-multiple).
+                self.assertEqual(
+                    f"{RECORDED_ARTIFACT_ID},{RECORDED_SBOM_ARTIFACT_ID}",
+                    download["with"]["artifact-ids"],
+                )
+                self.assertTrue(is_set(download["with"]["merge-multiple"]))
                 self.assertNotIn("name", download["with"])
                 self.assertEqual(RECORDED_ARTIFACT_ID, delete["env"]["ARTIFACT_ID"])
 
@@ -702,8 +765,118 @@ class PublishJobsTest(unittest.TestCase):
         self.assertEqual("7", build["env"]["DOCKER_BUILD_RECORD_RETENTION_DAYS"])
 
 
+class SigningTest(unittest.TestCase):
+    """Keyless signing and the SBOM attestation: where they sit, what they hold, what they use."""
+
+    def test_sign_after_push_and_alias(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            with self.subTest(name):
+                steps = steps_of(read(name), PUSH_JOB)
+                push = index_of(steps, is_push)
+                alias = index_of(steps, is_main_alias)
+                sign = index_of(steps, is_sign)
+                attest = index_of(steps, is_attest)
+                delete = index_of(steps, is_delete)
+
+                self.assertLess(push, alias)
+                self.assertLess(alias, sign)
+                self.assertLess(sign, attest)
+                self.assertLess(attest, delete)
+                self.assertEqual(len(steps) - 1, delete)
+
+    def test_only_push_job_has_id_token(self) -> None:
+        holders = []
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            workflow = read(path.name)
+            if grants_id_token(workflow.get("permissions")):
+                holders.append((path.name, "<workflow>"))
+            for job_id, job in (workflow.get("jobs") or {}).items():
+                if grants_id_token(job.get("permissions")):
+                    holders.append((path.name, job_id))
+
+        self.assertEqual([(DOCKER_PUBLISH, PUSH_JOB), (SERVICE_PUBLISH, PUSH_JOB)], holders)
+
+    def test_the_build_job_cannot_mint_an_oidc_token_and_the_workflow_grants_nothing(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            with self.subTest(name):
+                workflow = read(name)
+
+                self.assertEqual({}, workflow["permissions"])
+                self.assertFalse(grants_id_token(job_of(workflow, BUILD_JOB)["permissions"]))
+                self.assertEqual("write", job_of(workflow, PUSH_JOB)["permissions"]["id-token"])
+
+    def test_the_signature_and_the_attestation_are_of_the_digest_the_push_reported(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            for step_id in (SIGN_ID, ATTEST_ID):
+                with self.subTest(workflow=name, step=step_id):
+                    steps = steps_of(read(name), PUSH_JOB)
+                    step = steps[index_of(steps, lambda s: s.get("id") == step_id)]
+
+                    self.assertEqual(PUSHED_DIGEST, step["env"]["DIGEST"])
+                    self.assertIn('"$IMAGE@$DIGEST"', shell_code(step["run"]))
+
+    def test_cosign_is_installed_before_the_registry_login(self) -> None:
+        # So that a cosign that cannot be installed stops the job before anything is published.
+        for name in PUBLISH_WORKFLOWS:
+            with self.subTest(name):
+                steps = steps_of(read(name), PUSH_JOB)
+
+                self.assertLess(index_of(steps, is_load), index_of(steps, is_cosign_install))
+                self.assertLess(index_of(steps, is_cosign_install), index_of(steps, is_login))
+
+    def test_the_build_job_installs_no_cosign_and_signs_nothing(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            with self.subTest(name):
+                for step in steps_of(read(name), BUILD_JOB):
+                    self.assertFalse(is_cosign_install(step))
+                    self.assertNotRegex(str(step.get("run", "")), r"\bcosign\b")
+
+    def test_the_sbom_of_the_scanned_image_is_kept_seven_days_and_reported_by_id(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            with self.subTest(name):
+                workflow = read(name)
+                steps = steps_of(workflow, BUILD_JOB)
+                generation = steps[index_of(steps, is_sbom_generation)]
+                upload = steps[index_of(steps, is_sbom_upload)]
+
+                self.assertEqual("spdx-json", generation["with"]["format"])
+                self.assertEqual("${{ env.IMAGE }}:${{ env.TAG }}", generation["with"]["image"])
+                self.assertEqual(SBOM_FILE, generation["with"]["output-file"])
+                self.assertFalse(is_set(generation["with"]["upload-artifact"]))
+                self.assertEqual(SBOM_FILE, upload["with"]["path"])
+                self.assertEqual("sbom-${{ inputs.image-name }}.spdx.json", upload["with"]["name"])
+                self.assertEqual("7", str(upload["with"]["retention-days"]))
+                self.assertEqual("error", upload["with"]["if-no-files-found"])
+                self.assertEqual(
+                    "${{ steps.sbom.outputs.artifact-id }}",
+                    job_of(workflow, BUILD_JOB)["outputs"]["sbom-artifact-id"],
+                )
+                self.assertLess(steps.index(generation), steps.index(upload))
+                self.assertLess(index_of(steps, is_scan), steps.index(generation))
+
+    def test_the_sbom_is_attested_so_it_is_not_optional_and_a_failure_to_make_it_stops_the_build(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            with self.subTest(name):
+                steps = steps_of(read(name), BUILD_JOB)
+
+                for step in (steps[index_of(steps, is_sbom_generation)], steps[index_of(steps, is_sbom_upload)]):
+                    self.assertFalse(is_set(step.get("continue-on-error")), label(step))
+
+    def test_the_push_job_attests_the_sbom_it_downloaded_and_leaves_its_artifact_alone(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            with self.subTest(name):
+                steps = steps_of(read(name), PUSH_JOB)
+                attest = shell_code(steps[index_of(steps, is_attest)]["run"])
+                delete = shell_code(steps[index_of(steps, is_delete)]["run"])
+
+                self.assertIn('--predicate "$RUNNER_TEMP/handover/sbom.spdx.json"', attest)
+                self.assertNotIn("sbom", delete.lower())
+                self.assertNotIn("sbom", json.dumps(steps[index_of(steps, is_delete)]["env"]).lower())
+
+
 class PushJobScriptsTest(unittest.TestCase):
-    """The push job's load and delete scripts, run for real with `docker` and `gh` faked."""
+    """The push job's load, sign, attest and delete scripts, run for real with `docker`, `cosign`,
+    `sleep` and `gh` faked."""
 
     SCANNED = "sha256:" + "a" * 64
     OTHER = "sha256:" + "b" * 64
@@ -818,6 +991,69 @@ class PushJobScriptsTest(unittest.TestCase):
                 self.assertEqual(0, done.returncode)
                 self.assertIn("::warning", done.stdout)
                 self.assertEqual("", calls)
+
+    SIGN_STEPS = (
+        (SIGN_ID, r"^sign --yes ghcr\.io/o/app@sha256:a{64}$"),
+        (
+            ATTEST_ID,
+            r"^attest --yes --type spdxjson --predicate \S+/handover/sbom\.spdx\.json "
+            r"ghcr\.io/o/app@sha256:a{64}$",
+        ),
+    )
+
+    def cosign(self, step_id: str, succeeds_on_call: int | None, name: str = SERVICE_PUBLISH):
+        """Run a signing step against a cosign that fails until call number `succeeds_on_call`
+        (always, when None). Returns the result, the cosign calls and the sleeps."""
+        calls = tempfile.NamedTemporaryFile("r", suffix=".calls")
+        sleeps = tempfile.NamedTemporaryFile("r", suffix=".sleeps")
+        self.addCleanup(calls.close)
+        self.addCleanup(sleeps.close)
+        verdict = (
+            "exit 1"
+            if succeeds_on_call is None
+            else f'n=$(wc -l < {calls.name}); [ "$((n))" -ge {succeeds_on_call} ]'
+        )
+        fakes = {
+            "cosign": f'echo "$@" >> {calls.name}\n{verdict}\n',
+            "sleep": f'echo "$@" >> {sleeps.name}\n',
+        }
+        done = self.run_script(step_id, fakes, {"DIGEST": self.SCANNED}, name)
+        return done, calls.read().splitlines(), sleeps.read().splitlines()
+
+    def test_the_digest_is_signed_and_its_sbom_attested_keyless_with_no_prompt(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            for step_id, expected in self.SIGN_STEPS:
+                with self.subTest(workflow=name, step=step_id):
+                    done, calls, sleeps = self.cosign(step_id, 1, name)
+
+                    self.assertEqual(0, done.returncode, done.stderr)
+                    self.assertEqual(1, len(calls), calls)
+                    self.assertRegex(calls[0], expected)
+                    self.assertEqual([], sleeps)
+
+    def test_a_transient_failure_is_retried_after_a_pause_and_the_job_goes_on(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            for step_id, expected in self.SIGN_STEPS:
+                with self.subTest(workflow=name, step=step_id):
+                    done, calls, sleeps = self.cosign(step_id, 3, name)
+
+                    self.assertEqual(0, done.returncode, done.stderr)
+                    self.assertEqual(3, len(calls), calls)
+                    self.assertEqual(2, len(sleeps), sleeps)
+                    self.assertTrue(all(1 <= int(seconds) <= 60 for seconds in sleeps), sleeps)
+                    for call in calls:
+                        self.assertRegex(call, expected)
+
+    def test_a_failure_that_persists_fails_the_job_after_three_attempts_and_names_the_digest(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            for step_id, _ in self.SIGN_STEPS:
+                with self.subTest(workflow=name, step=step_id):
+                    done, calls, sleeps = self.cosign(step_id, None, name)
+
+                    self.assertEqual(1, done.returncode)
+                    self.assertEqual(3, len(calls), calls)
+                    self.assertEqual(2, len(sleeps), sleeps)
+                    self.assertRegex(done.stdout, r"::error[^\n]*" + self.SCANNED)
 
 
 class BuilderTest(unittest.TestCase):
@@ -1103,6 +1339,71 @@ class OrderCheckCatchesMistakesTest(unittest.TestCase):
                     with_step_before(read(name), is_push, sneaky),
                     "only the push, then the main alias",
                 )
+
+    def test_signature_or_attestation_before_the_alias_is_caught(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            for step, predicate in (("sign", is_sign), ("attest", is_attest)):
+                with self.subTest(workflow=name, step=step):
+                    self.assert_caught(
+                        swapped(read(name), is_main_alias, predicate),
+                        "is of a digest that is pushed and named by `main`",
+                    )
+
+    def test_signature_or_attestation_after_the_delete_is_caught(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            for step, predicate in (("sign", is_sign), ("attest", is_attest)):
+                with self.subTest(workflow=name, step=step):
+                    problems = order_violations(swapped(read(name), predicate, is_delete))
+
+                    self.assertTrue(any("must be the last step" in p for p in problems), problems)
+                    self.assertTrue(any("is kept until the" in p for p in problems), problems)
+
+    def test_missing_installer_signature_or_attestation_is_caught(self) -> None:
+        cases = (
+            ("installer", is_cosign_install, "expected exactly one cosign installer step, found 0"),
+            ("signature", is_sign, "expected exactly one `id: sign` step, found 0"),
+            ("attestation", is_attest, "expected exactly one `id: attest` step, found 0"),
+        )
+        for name in PUBLISH_WORKFLOWS:
+            for case, predicate, expected in cases:
+                with self.subTest(workflow=name, case=case):
+                    self.assertIn(expected, order_violations(without(read(name), predicate)))
+
+    def test_installer_after_the_login_is_caught(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            with self.subTest(name):
+                self.assert_caught(
+                    swapped(read(name), is_cosign_install, is_login),
+                    "must stop the job before the registry is touched",
+                )
+
+    def test_continue_on_error_on_the_installer_signature_or_attestation_is_caught(self) -> None:
+        targets = {"installer": is_cosign_install, "signature": is_sign, "attestation": is_attest}
+        for name in PUBLISH_WORKFLOWS:
+            for target, predicate in targets.items():
+                with self.subTest(workflow=name, step=target):
+                    self.assert_caught(
+                        with_key(read(name), predicate, "continue-on-error", True),
+                        "continue-on-error",
+                    )
+
+    def test_condition_on_the_signature_or_the_attestation_is_caught(self) -> None:
+        for name in PUBLISH_WORKFLOWS:
+            for target, predicate in (("signature", is_sign), ("attestation", is_attest)):
+                for condition in ("${{ false }}", "${{ inputs.image-name != 'x' }}", "${{ always() }}"):
+                    with self.subTest(workflow=name, step=target, condition=condition):
+                        self.assert_caught(
+                            with_key(read(name), predicate, "if", condition),
+                            "would leave a published image unsigned",
+                        )
+
+    def test_an_id_token_in_any_form_is_recognised(self) -> None:
+        self.assertTrue(grants_id_token({"contents": "read", "id-token": "write"}))
+        self.assertTrue(grants_id_token("write-all"))
+        self.assertFalse(grants_id_token({"contents": "read", "id-token": "none"}))
+        self.assertFalse(grants_id_token({"contents": "read"}))
+        self.assertFalse(grants_id_token("read-all"))
+        self.assertFalse(grants_id_token(None))
 
 
 if __name__ == "__main__":

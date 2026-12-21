@@ -11,6 +11,15 @@ name: service-publish
 # No version and no GitHub Release: a later release retags a digest that already ran,
 # it does not rebuild. service-release stays for products that release by rebuilding.
 #
+# Then, still in `push`, it signs the pushed digest with cosign, keyless, and attests the
+# SBOM that `build` generated for the scanned image. `push` is the only job that can mint
+# the OIDC token that this needs. Keyless means Sigstore's public Fulcio issues the
+# certificate and its public Rekor log records each signature and attestation for good,
+# with the organisation and repository names, the workflow path, the branch, the commit
+# SHA and the time of publication; the image and the code stay private. A failure to sign
+# or to attest fails the publication, after three attempts. What a signature must say to
+# be believed is the verify-signature action's policy: exact identity, never a pattern.
+#
 # The scan and the gate run unconditionally (the gate fails when the scan left no
 # report), and nothing leaves the build job before them; the push sends only the image
 # ID that was scanned (tests/test_publish_order.py).
@@ -112,6 +121,7 @@ jobs:
     outputs:
       image-id: ${{ steps.image-id.outputs.id }}
       artifact-id: ${{ steps.handover.outputs.artifact-id }}
+      sbom-artifact-id: ${{ steps.sbom.outputs.artifact-id }}
     steps:
       # The tags say `main`, and the image updater deploys what `main` names: a call
       # from any other ref would put unmerged code there.
@@ -206,17 +216,30 @@ jobs:
           only-fixed: true
           output-format: sarif
 
-      # Informational supply-chain record of exactly the bytes about to be published.
-      # Never blocks: a syft hiccup must not fail an otherwise green publication.
+      # The SBOM of exactly the bytes about to be published. The push job attests it to
+      # the pushed digest, so it is no longer a record that may be missing: a failure here
+      # stops the build, before anything is pushed. It runs even when the gate fails, so
+      # that a blocked image still has its record.
       - name: Generate SBOM
         if: ${{ !cancelled() }}
-        continue-on-error: true
         uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           image: ${{ env.IMAGE }}:${{ env.TAG }}
           format: spdx-json
-          artifact-name: sbom-${{ inputs.image-name }}.spdx.json
-          upload-artifact-retention: 7
+          output-file: ${{ runner.temp }}/sbom.spdx.json
+          upload-artifact: false   # kept by the next step, which reports the artifact's ID
+
+      # Kept 7 days, as the other build records are. The push job fetches it by ID, as it
+      # does the image, and never deletes it: it stays readable after the run.
+      - name: Keep the SBOM
+        id: sbom
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom-${{ inputs.image-name }}.spdx.json
+          path: ${{ runner.temp }}/sbom.spdx.json
+          retention-days: 7
+          if-no-files-found: error
 
       - name: Gate on vulnerabilities
         uses: cgf-platform/shared-workflows/.github/actions/vulnerability-gate@v4.1.0
@@ -246,8 +269,8 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
-  # The only job with a registry credential, and the only one that can sign (a later
-  # step). It runs none of the caller's code: no checkout, no Gradle, no caller script.
+  # The only job with a registry credential, and the only one that can sign. It runs none
+  # of the caller's code: no checkout, no Gradle, no caller script.
   push:
     name: Push
     needs: build
@@ -256,7 +279,7 @@ jobs:
     permissions:
       contents: read
       packages: write   # push the image
-      id-token: write   # keyless signing of the pushed digest, in a later step
+      id-token: write   # keyless signing of the pushed digest and its SBOM attestation
       actions: write    # delete the hand-over artifact
     env:
       IMAGE: ghcr.io/${{ github.repository_owner }}/${{ inputs.image-name }}
@@ -265,13 +288,15 @@ jobs:
       image: ${{ steps.push.outputs.image }}
       digest: ${{ steps.push.outputs.digest }}
     steps:
-      # By the ID the build job reported, not by name: the name carries the run attempt,
+      # By the IDs the build job reported, not by name: the name carries the run attempt,
       # which a "Re-run failed jobs" increments although the build job is not re-run,
-      # while the artifact keeps its ID for the whole run.
-      - name: Download the image
+      # while an artifact keeps its ID for the whole run. The image and its SBOM land in
+      # one directory: image.tar.gz and sbom.spdx.json.
+      - name: Download the image and its SBOM
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          artifact-ids: ${{ needs.build.outputs.artifact-id }},${{ needs.build.outputs.sbom-artifact-id }}
+          merge-multiple: true
           path: ${{ runner.temp }}/handover
 
       # Nothing has touched the registry yet. The image that was scanned is the one
@@ -289,6 +314,14 @@ jobs:
             echo "::error title=Image changed in the hand-over::The loaded $IMAGE:$TAG is '${loaded_id:-missing}', not the scanned image '${EXPECTED_ID:-unrecorded}'. Refusing to log in or push bytes that were not scanned."
             exit 1
           fi
+
+      # Before the login, so that a cosign that cannot be installed stops the job while
+      # nothing has been published. Pinned by commit with the version it installs, and the
+      # same pair as the verify-signature action's (tests/test_signature_policy.py).
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.7
 
       - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -344,8 +377,56 @@ jobs:
             exit 1
           fi
 
+      # Keyless: the job's OIDC token (`id-token: write`, held by this job alone) buys a
+      # short-lived certificate from Sigstore's public Fulcio, and the signature is entered
+      # in the public Rekor log, for good, with the organisation, repository, workflow
+      # path, branch, commit and time; the image and the code stay private. By digest,
+      # never by tag. After three attempts a failure fails the job: the image is already
+      # published, and an unsigned one does not pass the release.
+      - name: Sign the image
+        id: sign
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          max_attempts=3
+          backoff_seconds=10
+          attempt=1
+          until cosign sign --yes "$IMAGE@$DIGEST"; do
+            if [ "$attempt" -ge "$max_attempts" ]; then
+              echo "::error title=Signing failed::cosign could not sign $IMAGE@$DIGEST in $max_attempts attempts. The image is published but unsigned, and the release refuses it. Re-run the failed jobs."
+              exit 1
+            fi
+            echo "::warning title=Signing retried::Attempt $attempt of $max_attempts failed; trying again in $((attempt * backoff_seconds)) seconds."
+            sleep "$((attempt * backoff_seconds))"
+            attempt=$((attempt + 1))
+          done
+
+      # The SBOM that the build job generated for the scanned image, signed and attached to
+      # the digest as an SPDX attestation, so that the release reads it from the registry
+      # and not from a run that may have expired. Same retries, same Rekor entry.
+      - name: Attest the SBOM
+        id: attest
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          max_attempts=3
+          backoff_seconds=10
+          attempt=1
+          until cosign attest --yes --type spdxjson --predicate "$RUNNER_TEMP/handover/sbom.spdx.json" "$IMAGE@$DIGEST"; do
+            if [ "$attempt" -ge "$max_attempts" ]; then
+              echo "::error title=Attestation failed::cosign could not attest the SBOM of $IMAGE@$DIGEST in $max_attempts attempts. The image is published but has no SBOM attestation, and the release refuses it. Re-run the failed jobs."
+              exit 1
+            fi
+            echo "::warning title=Attestation retried::Attempt $attempt of $max_attempts failed; trying again in $((attempt * backoff_seconds)) seconds."
+            sleep "$((attempt * backoff_seconds))"
+            attempt=$((attempt + 1))
+          done
+
       # Last, so that a re-run of this job after any failure above still finds the
-      # artifact: a step that can fail after the push (signing) goes before this one.
+      # artifact: a step that can fail after the push (signing, attestation) goes before
+      # this one. Only the image's artifact: the SBOM's is kept for its 7 days.
       # A failed delete is a warning, not a failure: the artifact expires after one day.
       - name: Delete the hand-over artifact
         id: delete-handover
