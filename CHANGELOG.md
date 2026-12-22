@@ -25,8 +25,11 @@ platform carries it, as planned in `platform-gitops` roadmap §4.5 ("Secret scan
   the fleet Renovate reads, with no network and the checkout mounted read-only. It is not
   `gitleaks/gitleaks-action`, which needs a paid licence for an organisation. It reads the
   files as checked out, not the git history, and any finding fails the job. It reports even
-  when actionlint or zizmor failed, so one run reports all three. `--redact` keeps every
-  secret out of the log: a finding is printed as its rule, file and line.
+  when actionlint or zizmor failed, so one run reports all three. A finding reaches the log
+  as an error annotation with its rule, file, line and fingerprint, and nothing else: it is
+  printed by a template that reads no secret, match or line field, and not by `--verbose`,
+  which prints the text around a finding and redacts only that finding's own secret.
+  `--redact` stays on besides.
 - **A `.gitleaks.toml` at the root of the caller's repo is the scan's policy**, for
   allowlists of test fixtures. It must start with `[extend]` and `useDefault = true`: gitleaks
   reads a file without them as replacing its default rules, and the scan would find nothing.

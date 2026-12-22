@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import subprocess
 import tempfile
 import textwrap
@@ -68,7 +69,16 @@ FLEET_DOCKER_PIN_FILES = re.compile(r"(^|/)\.github/actions/[^/]+/action\.ya?ml$
 # Not a credential: made up, and written in two pieces so that the scan of this repo, which
 # runs on these very tests, does not flag them. gitleaks reads the whole as a GitHub token.
 FAKE_GITHUB_TOKEN = "ghp_" + "aB3dE5fG7hI9jK1lM3nO5pQ7rS9tU1vW3xY5"
+# More made-up values, in pieces for the same reason: a password and a second token, and the
+# value of an `api_key`, which gitleaks reads as a `generic-api-key`.
+FAKE_PASSWORD = "Hk29x" + "Lq81Zv"
+FAKE_SECOND_TOKEN = "ghp_" + "Zq9Wx8Ec7Rv6Tb5Yn4Um3Ik2Ol1Pa0Sd9Fg8"
+FAKE_API_VALUE = "qZ8vN2xK5m" + "R7tB4cD9fG1hJ5kP3wL6y"
 FENCED_TOML = re.compile(r"```toml\n(.*?)```", re.DOTALL)
+FINDINGS_TEMPLATE = f"{ACTION_DIR}/findings.tmpl"
+# What the template may print of a finding. Its `Secret`, `Match`, `Line` (the whole line)
+# and `Context` fields are the ones that can carry a value.
+TEMPLATE_FIELDS = {"RuleID", "File", "StartLine", "Fingerprint"}
 # An empty `zizmor-config` is falsy, so the policy beside the action is the fallback.
 DEFAULT_POLICY_EXPRESSION = re.compile(
     r"^\$\{\{\s*inputs\.zizmor-config\s*\|\|\s*"
@@ -124,6 +134,27 @@ def run_lines(step: dict) -> list[str]:
 def docker_command() -> str:
     [command] = [l for l in run_lines(secret_scan_step()) if l.startswith("docker run")]
     return command
+
+
+def gitleaks_arguments() -> list[str]:
+    """What follows the image in the `docker run`: gitleaks' own command line."""
+    tokens = shlex.split(docker_command())
+    return tokens[tokens.index("$GITLEAKS_IMAGE") + 1 :]
+
+
+def template_fields(template: str) -> set[str]:
+    """The fields of a finding that a gitleaks template reads, `.File` and the like."""
+    fields: set[str] = set()
+    for action in re.findall(r"\{\{(.*?)\}\}", template, re.DOTALL):
+        action = re.sub(r"/\*.*?\*/", "", action, flags=re.DOTALL)
+        action = re.sub(r'"(?:[^"\\]|\\.)*"', '""', action)
+        fields.update(re.findall(r"(?<![\w\"])\.([A-Za-z]\w*)", action))
+    return fields
+
+
+def windows(value: str, size: int = 8) -> list[str]:
+    """Every run of `size` characters of `value`."""
+    return [value[i : i + size] for i in range(len(value) - size + 1)]
 
 
 def readme_gitleaks_toml() -> str:
@@ -246,20 +277,49 @@ class SecretScanStepTest(unittest.TestCase):
         self.assertIn("--exit-code=1", command)
         self.assertNotIn("continue-on-error", secret_scan_step())
 
-    def test_the_findings_are_printed_without_their_values(self) -> None:
-        command = docker_command()
+    def test_findings_come_from_a_template_and_never_from_verbose_output(self) -> None:
+        arguments = gitleaks_arguments()
 
-        # Without --verbose gitleaks prints no finding at all, only a count.
-        self.assertIn("--verbose", command)
-        for report in ("--report-path", " -r ", "--report-format", " -f "):
-            with self.subTest(flag=report):
-                self.assertNotIn(report, command)
+        # `--verbose` prints the text around a finding, and redacts only the finding's own
+        # secret: a neighbouring secret, or a `generic-api-key` match that starts with a
+        # token, reaches the log.
+        self.assertNotIn("--verbose", arguments)
+        self.assertNotIn("-v", arguments)
+        for flag, value in (
+            ("--report-format", "template"),
+            ("--report-template", "/findings.tmpl"),
+            ("--report-path", "-"),
+        ):
+            with self.subTest(flag=flag):
+                self.assertEqual(value, arguments[arguments.index(flag) + 1])
+
+    def test_no_colour_codes_reach_the_log(self) -> None:
+        self.assertIn("--no-color", gitleaks_arguments())
+
+    def test_the_template_is_mounted_read_only_from_beside_the_action(self) -> None:
+        self.assertIn(
+            '-v "$GITHUB_ACTION_PATH/findings.tmpl:/findings.tmpl:ro"', docker_command()
+        )
+        self.assertTrue((REPO_ROOT / FINDINGS_TEMPLATE).is_file())
+
+    def test_the_template_reads_only_rule_file_line_and_fingerprint(self) -> None:
+        fields = template_fields(read_repo_text(FINDINGS_TEMPLATE))
+
+        self.assertEqual(TEMPLATE_FIELDS, fields)
+
+    def test_the_template_checks_what_it_extracts_the_fields_of(self) -> None:
+        self.assertEqual(
+            {"Secret", "Match"},
+            template_fields('{{ range . }}{{ .Secret }} {{ printf "%s" .Match }} ".Line"{{ end }}'),
+        )
+        self.assertEqual(set(), template_fields("{{/* .Secret */}}"))
 
     def test_the_tree_is_read_through_a_read_only_mount_with_no_network(self) -> None:
         command = docker_command()
 
         self.assertIn("--network none", command)
-        self.assertIn('-v "$PWD:/repo:ro" -w /repo', command)
+        self.assertIn('-v "$PWD:/repo:ro"', command)
+        self.assertIn("-w /repo", command)
         self.assertRegex(command, r'"\$GITLEAKS_IMAGE"\s+dir\s')
         self.assertTrue(command.rstrip().endswith(" ."), "scans the checkout's root")
 
@@ -269,10 +329,9 @@ class SecretScanStepTest(unittest.TestCase):
         # Same step, first command: with `-e` a refusal stops the step before gitleaks runs.
         # `-I` keeps the caller's checkout, the working directory, out of the import path.
         self.assertEqual(
-            ['python3 -I "$GITHUB_ACTION_PATH/gitleaks_config.py"'], lines[:1]
+            'python3 -I "$GITHUB_ACTION_PATH/gitleaks_config.py"', lines[0]
         )
-        self.assertEqual(2, len(lines))
-        self.assertTrue(lines[1].startswith("docker run"))
+        self.assertTrue(lines[-1].startswith("docker run"))
         self.assertTrue((REPO_ROOT / ACTION_DIR / "gitleaks_config.py").is_file())
 
     def test_the_scan_holds_no_credential(self) -> None:
@@ -350,16 +409,63 @@ class SecretScanBehaviourTest(unittest.TestCase):
         completed, _ = self.scan({"settings.txt": f"token = {FAKE_GITHUB_TOKEN}\n"})
 
         self.assertEqual(1, completed.returncode, self.output(completed))
-        self.assertIn("RuleID:      github-pat", self.output(completed))
-        self.assertIn("File:        settings.txt", self.output(completed))
+        self.assertIn(
+            "::error file=settings.txt,line=1,title=gitleaks github-pat::", completed.stdout
+        )
+
+    def test_each_finding_is_one_annotation_with_its_fingerprint_for_gitleaksignore(self) -> None:
+        completed, _ = self.scan({"src/settings.txt": f"a = 1\ntoken = {FAKE_GITHUB_TOKEN}\n"})
+
+        commands = [line for line in completed.stdout.splitlines() if line.startswith("::")]
+        self.assertEqual(1, len(commands), completed.stdout)
+        self.assertTrue(
+            commands[0].startswith("::error file=src/settings.txt,line=2,title=gitleaks github-pat::")
+        )
+        self.assertIn("src/settings.txt:github-pat:2", commands[0])
 
     def test_the_log_never_carries_the_secret_or_any_piece_of_it(self) -> None:
         completed, _ = self.scan({"settings.txt": f"token = {FAKE_GITHUB_TOKEN}\n"})
 
         printed = self.output(completed)
-        self.assertIn("REDACTED", printed)
-        self.assertNotIn(FAKE_GITHUB_TOKEN, printed)
-        self.assertNotIn(FAKE_GITHUB_TOKEN.removeprefix("ghp_")[:12], printed)
+        self.assertEqual(1, completed.returncode, printed)
+        self.assertEqual([], [w for w in windows(FAKE_GITHUB_TOKEN) if w in printed])
+
+    def test_secrets_and_a_password_on_one_line_never_reach_the_log(self) -> None:
+        # The `generic-api-key` match of this line starts with the first token and the
+        # `api_key` after it, so the text around a finding holds the other secrets.
+        line = (
+            f"db_password={FAKE_PASSWORD} {FAKE_GITHUB_TOKEN}.api_key = \"{FAKE_API_VALUE}\""
+            f" other={FAKE_SECOND_TOKEN}\n"
+        )
+        completed, _ = self.scan({"settings.txt": line})
+
+        printed = self.output(completed)
+        self.assertEqual(1, completed.returncode, printed)
+        for rule in ("github-pat", "generic-api-key"):
+            self.assertIn(f"title=gitleaks {rule}::", completed.stdout)
+        for name, value in (
+            ("password", FAKE_PASSWORD),
+            ("first token", FAKE_GITHUB_TOKEN),
+            ("api key", FAKE_API_VALUE),
+            ("second token", FAKE_SECOND_TOKEN),
+        ):
+            with self.subTest(value=name):
+                self.assertEqual([], [w for w in windows(value) if w in printed])
+
+    def test_a_hostile_file_name_cannot_forge_a_workflow_command(self) -> None:
+        completed, _ = self.scan(
+            {"a,b:c%d\n::error::forged.txt": f"token = {FAKE_GITHUB_TOKEN}\n"}
+        )
+
+        self.assertEqual(1, completed.returncode, self.output(completed))
+        self.assertEqual(1, len(completed.stdout.splitlines()), completed.stdout)
+        self.assertTrue(
+            completed.stdout.startswith(
+                "::error file=a%2Cb%3Ac%25d%0A%3A%3Aerror%3A%3Aforged.txt,line=1,"
+                "title=gitleaks github-pat::"
+            ),
+            completed.stdout,
+        )
 
     def test_a_clean_tree_passes(self) -> None:
         completed, _ = self.scan({"README.md": "# nothing to see\n"})
@@ -392,7 +498,7 @@ class SecretScanBehaviourTest(unittest.TestCase):
         )
 
         self.assertEqual(1, completed.returncode, self.output(completed))
-        self.assertIn("File:        src/main/settings.txt", self.output(completed))
+        self.assertIn("file=src/main/settings.txt,line=1,", completed.stdout)
 
     def test_a_toml_without_extend_is_refused_and_gitleaks_never_runs(self) -> None:
         # gitleaks 8.30.1 reads such a file as replacing its default rules, and the scan then
@@ -431,7 +537,7 @@ class SecretScanBehaviourTest(unittest.TestCase):
         )
 
         self.assertEqual(1, completed.returncode, self.output(completed))
-        self.assertIn("RuleID:      github-pat", self.output(completed))
+        self.assertIn("title=gitleaks github-pat::", completed.stdout)
 
     def test_a_gitleaks_allow_comment_allows_its_line_only(self) -> None:
         completed, _ = self.scan(
@@ -442,7 +548,7 @@ class SecretScanBehaviourTest(unittest.TestCase):
         )
 
         self.assertEqual(1, completed.returncode, self.output(completed))
-        self.assertIn("File:        other.txt", self.output(completed))
+        self.assertIn("file=other.txt,line=1,", completed.stdout)
         self.assertNotIn("allowed.txt", self.output(completed))
 
     def test_a_fingerprint_in_gitleaksignore_allows_one_finding(self) -> None:

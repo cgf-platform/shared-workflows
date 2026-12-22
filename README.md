@@ -398,9 +398,12 @@ has no secret scanning on a private repo, and this scan is what stands in for it
 
 - **What it reads**: the files as checked out, as the Trivy filesystem scan did, not the
   git history. A secret that was committed and then deleted is not found, and is not safe:
-  rotate it. Findings are printed with their rule, file and line (`RuleID: github-pat`,
-  `File: src/Settings.java`), and never their value: the scan runs with `--redact`, so no
-  secret reaches the log.
+  rotate it. Each finding is printed as one error annotation from its rule, file, line and
+  fingerprint, and from nothing else: `::error file=src/Settings.java,line=12,title=gitleaks
+  github-pat::`. A template that reads no `Secret`, `Match` or `Line` field prints it, and
+  `--redact` stays on besides. The scan does not use `--verbose`, which prints the text
+  around a finding and redacts only that finding's own secret, so a neighbouring password or
+  token would reach the log.
 - **How it runs**: the CLI, from its official image `ghcr.io/gitleaks/gitleaks` pinned by
   tag and digest (the fleet Renovate bumps it), with no network and the checkout mounted
   read-only. It is not `gitleaks/gitleaks-action`, which needs a paid licence for an
@@ -421,9 +424,9 @@ has no secret scanning on a private repo, and this scan is what stands in for it
   paths = ['''src/test/resources/fixtures/''']
   ```
 
-  For one finding, a `.gitleaksignore` at the root lists its `Fingerprint` from the log
-  (`src/test/Fixture.java:generic-api-key:12`), and a `gitleaks:allow` comment on the line
-  allows that line. These files are reviewed with the rest of the pull request, so an
+  For one finding, a `.gitleaksignore` at the root lists the fingerprint named in its
+  annotation (`src/test/Fixture.java:generic-api-key:12`), and a `gitleaks:allow` comment on
+  the line allows that line. These files are reviewed with the rest of the pull request, so an
   exception is a visible decision.
 - **Opt out**: `secret-scan: false` on the call of `service-validate`, `app-validate` or
   `workflow-audit` skips the scan. Nothing else of the audit changes. Any other value keeps

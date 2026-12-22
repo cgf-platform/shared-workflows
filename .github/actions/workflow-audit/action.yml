@@ -64,9 +64,11 @@ runs:
     # `.gitleaksignore` at the root of the caller's checkout is read. A `.gitleaks.toml`
     # that does not extend the default rules would replace them and the scan would pass on
     # anything, so the guard refuses it first, in this step and before gitleaks starts
-    # (the runner's bash runs with `-e`). `--redact=100` keeps every secret out of the log
-    # (`--verbose` prints each finding's rule, file and line, and without it only a count).
-    # No network, and the checkout is mounted read-only.
+    # (the runner's bash runs with `-e`). A finding is printed by findings.tmpl, as an error
+    # annotation with its rule, file, line and fingerprint and nothing else: not `--verbose`,
+    # which prints the text around a finding and redacts only that finding's own secret, so
+    # a neighbouring secret reaches the log. `--redact=100` stays as a second guard. No
+    # network, and the checkout is mounted read-only.
     - name: Scan for committed secrets
       if: ${{ !cancelled() && inputs.secret-scan != 'false' }}
       shell: bash
@@ -75,6 +77,8 @@ runs:
         GITLEAKS_IMAGE: ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
       run: |
         python3 -I "$GITHUB_ACTION_PATH/gitleaks_config.py"
-        docker run --rm --network none -v "$PWD:/repo:ro" -w /repo \
+        docker run --rm --network none \
+          -v "$PWD:/repo:ro" -v "$GITHUB_ACTION_PATH/findings.tmpl:/findings.tmpl:ro" -w /repo \
           "$GITLEAKS_IMAGE" \
-          dir --redact=100 --exit-code=1 --no-banner --no-color --verbose .
+          dir --redact=100 --exit-code=1 --no-banner --no-color \
+          --report-format template --report-template /findings.tmpl --report-path - .
