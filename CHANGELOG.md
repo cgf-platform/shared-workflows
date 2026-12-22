@@ -11,6 +11,63 @@ existing green build. **PATCH** — a fix restoring intended behaviour.
 
 ---
 
+## v5.1.0
+
+The workflow audit scans the checked-out tree for committed secrets. A product repo that
+dropped its own Trivy file scan, the only secret scan on a pull request, keeps one: the
+platform carries it, as planned in `platform-gitops` roadmap §4.5 ("Secret scanning in CI").
+
+**New**
+- **`workflow-audit` scans for secrets with gitleaks**, a third check after actionlint and
+  zizmor, in the reusable workflow and in the composite action, so `service-validate` and
+  `app-validate` run it on every pull request. It runs the gitleaks CLI from its official
+  image `ghcr.io/gitleaks/gitleaks` (v8.30.1), pinned by tag and digest with the annotation
+  the fleet Renovate reads, with no network and the checkout mounted read-only. It is not
+  `gitleaks/gitleaks-action`, which needs a paid licence for an organisation. It reads the
+  files as checked out, not the git history, and any finding fails the job. It reports even
+  when actionlint or zizmor failed, so one run reports all three. `--redact` keeps every
+  secret out of the log: a finding is printed as its rule, file and line.
+- **A `.gitleaks.toml` at the root of the caller's repo is the scan's policy**, for
+  allowlists of test fixtures. It must start with `[extend]` and `useDefault = true`: a
+  file without them replaces the default rules and the scan finds nothing. A
+  `.gitleaksignore` (fingerprints) and `gitleaks:allow` comments work as gitleaks defines
+  them. The README shows an example.
+- **The optional input `secret-scan`** (default `true`) on `workflow-audit`, on
+  `service-validate` and on `app-validate`, which pass it through; the composite action
+  takes `true` or `false` as strings. `secret-scan: false` skips the scan and changes
+  nothing else; any other value keeps it. No new permission: `contents: read`, as the audit
+  already asks.
+
+**Behaviour you will notice**
+- **A pull request that passes today can fail.** A caller that moves from v5.0.0 to v5.1.0
+  and has a committed secret, or something gitleaks takes for one, fails validation on its
+  next pull request, and the failing check names the rule, file and line. Fix it, rotate
+  the secret if it was real, allow a fixture in `.gitleaks.toml`, or opt out with
+  `secret-scan: false`. The history of the repo is not scanned: a secret that was deleted
+  from the tree stays in it.
+- **Why this is a MINOR and not a MAJOR**, against the rule above that a tightened gate is
+  one: the scan takes over the secret scan that product repos ran themselves with Trivy
+  and remove in the same move; it adds no permission and renames nothing; and one input
+  switches it off. Read the first run after the bump all the same.
+
+**Migrating**
+
+A caller of `service-validate` or `app-validate` changes only its tag. To keep the scan off
+until its findings are cleared:
+
+```yaml
+jobs:
+  validate:
+    uses: cgf-platform/shared-workflows/.github/workflows/service-validate.yml@v5.1.0
+    with:
+      service-name: order-service
+      secret-scan: false   # temporary: remove once the findings are cleared
+```
+
+A product repo that ran a Trivy file scan removes that job.
+
+---
+
 ## v5.0.0
 
 One golden path for each kind of product, with the same three stages: validate on the pull
