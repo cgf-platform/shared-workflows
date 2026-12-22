@@ -112,10 +112,23 @@ class ServiceValidateAuditTest(unittest.TestCase):
         self.assertIs(False, zizmor_config["required"])
         self.assertEqual("", zizmor_config["default"])
 
+    def test_the_secret_scan_input_is_optional_and_on_by_default(self) -> None:
+        secret_scan = workflow_call_inputs(read(SERVICE_VALIDATE))["secret-scan"]
+
+        self.assertEqual("boolean", secret_scan["type"])
+        self.assertIs(False, secret_scan["required"])
+        self.assertIs(True, secret_scan["default"])
+
     def test_the_audit_job_gets_the_policy_file_and_only_what_it_needs(self) -> None:
         job = self.audit_jobs()["workflow-audit"]
 
-        self.assertEqual({"zizmor-config": "${{ inputs.zizmor-config }}"}, job["with"])
+        self.assertEqual(
+            {
+                "zizmor-config": "${{ inputs.zizmor-config }}",
+                "secret-scan": "${{ inputs.secret-scan }}",
+            },
+            job["with"],
+        )
         self.assertEqual({"contents": "read"}, job.get("permissions"))
         self.assertNotIn("secrets", job)
 

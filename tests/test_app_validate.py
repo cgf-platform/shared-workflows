@@ -332,11 +332,24 @@ class WorkflowShapeTest(unittest.TestCase):
             r"^cgf-platform/shared-workflows/\.github/workflows/workflow-audit\.yml"
             r"@v\d+\.\d+\.\d+$",
         )
-        self.assertEqual({"zizmor-config": "${{ inputs.zizmor-config }}"}, audit["with"])
+        self.assertEqual(
+            {
+                "zizmor-config": "${{ inputs.zizmor-config }}",
+                "secret-scan": "${{ inputs.secret-scan }}",
+            },
+            audit["with"],
+        )
         self.assertNotIn("secrets", audit)
         zizmor_config = workflow_call_inputs(workflow)["zizmor-config"]
         self.assertEqual("", zizmor_config["default"])
         self.assertIs(False, zizmor_config["required"])
+
+    def test_the_secret_scan_input_is_optional_and_on_by_default(self) -> None:
+        secret_scan = workflow_call_inputs(read(APP_VALIDATE))["secret-scan"]
+
+        self.assertEqual("boolean", secret_scan["type"])
+        self.assertIs(False, secret_scan["required"])
+        self.assertIs(True, secret_scan["default"])
 
 
 class ImageJobTest(unittest.TestCase):

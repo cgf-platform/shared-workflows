@@ -1,14 +1,22 @@
 """Tests for the workflow audit: the composite action, the reusable workflow, the policy.
 
 `workflow-audit` runs actionlint (pinned by image digest) and zizmor (the action pinned by
-commit SHA) over a repo's workflows and actions. It exists once here so that no product
-repo keeps its own copy of the job. What is pinned, on the parsed files, is:
-- both tools are pinned and each pin lives in one place, so a bump is one edit;
+commit SHA) over a repo's workflows and actions, then scans the checked-out tree for
+committed secrets with gitleaks (its image pinned by tag and digest). It exists once here
+so that no product repo keeps its own copy of the job. What is pinned, on the parsed
+files, is:
+- all three tools are pinned and each pin lives in one place, so a bump is one edit;
+- the secret scan reports even when an earlier check failed, redacts every secret, reads
+  the checkout through a read-only mount with no network, and is on unless a caller opts
+  out with `secret-scan: false`, which both validate workflows pass through;
 - an empty `zizmor-config` falls back to the policy that ships beside the action, and
   that policy hash-pins third-party actions;
 - the reusable workflow holds no write scope, runs one job and hands the audit its inputs;
 - this repo's own CI audits with the local copy of the action, not a released tag.
-No test runs the tools: actionlint and zizmor run in CI on the files these tests describe.
+actionlint and zizmor are not run by these tests: they run in CI on the files these tests
+describe. The secret scan is: `SecretScanBehaviourTest` runs the very command of the action
+with the pinned image on a temporary directory, which needs Docker (the runner image ships
+it). Without `docker` those tests fail; they never skip.
 
 The files are parsed with Ruby's standard YAML library, see yaml_helpers.py.
 
@@ -17,8 +25,13 @@ Run from the repo root:  python3 -m unittest discover -s tests -v
 
 from __future__ import annotations
 
+import os
 import re
+import subprocess
+import tempfile
+import textwrap
 import unittest
+from pathlib import Path
 
 from yaml_helpers import REPO_ROOT, read, read_repo_text, read_repo_yaml
 
@@ -39,6 +52,23 @@ OWN_ACTION_BY_TAG = re.compile(
     r"^cgf-platform/shared-workflows/\.github/actions/workflow-audit@v\d+\.\d+\.\d+$"
 )
 LOCAL_ACTION = "./.github/actions/workflow-audit"
+GITLEAKS_IMAGE = "ghcr.io/gitleaks/gitleaks"
+GITLEAKS_PIN = re.compile(
+    r"^ghcr\.io/gitleaks/gitleaks:v\d+\.\d+\.\d+@sha256:[0-9a-f]{64}$"
+)
+GITLEAKS_RENOVATE_HINT = "# renovate: datasource=docker depName=ghcr.io/gitleaks/gitleaks"
+# The fleet Renovate's custom manager for an image pinned as name:tag@sha256:digest on the
+# line after a `# renovate:` annotation, as platform-automation's renovate/github-actions.json
+# writes it (its JSON escapes removed, `(?<n>` spelled `(?P<n>`), and the files it reads.
+FLEET_DOCKER_PIN_MANAGER = re.compile(
+    r"#\s*renovate:\s*datasource=(?P<datasource>docker)\s+depName=(?P<depName>\S+)[ \t]*\n"
+    r"[^\n]*?:(?P<currentValue>[^\s:@\"']+)@(?P<currentDigest>sha256:[a-f0-9]{64})"
+)
+FLEET_DOCKER_PIN_FILES = re.compile(r"(^|/)\.github/actions/[^/]+/action\.ya?ml$")
+# Not a credential: made up, and written in two pieces so that the scan of this repo, which
+# runs on these very tests, does not flag them. gitleaks reads the whole as a GitHub token.
+FAKE_GITHUB_TOKEN = "ghp_" + "aB3dE5fG7hI9jK1lM3nO5pQ7rS9tU1vW3xY5"
+FENCED_TOML = re.compile(r"```toml\n(.*?)```", re.DOTALL)
 # An empty `zizmor-config` is falsy, so the policy beside the action is the fallback.
 DEFAULT_POLICY_EXPRESSION = re.compile(
     r"^\$\{\{\s*inputs\.zizmor-config\s*\|\|\s*"
@@ -73,6 +103,22 @@ def zizmor_step() -> dict:
     ]
     assert len(matching) == 1, f"expected one zizmor step, found {len(matching)}"
     return matching[0]
+
+
+def secret_scan_step() -> dict:
+    matching = [
+        s
+        for s in steps(read_repo_yaml(ACTION)["runs"])
+        if "GITLEAKS_IMAGE" in s.get("env", {})
+    ]
+    assert len(matching) == 1, f"expected one secret scan step, found {len(matching)}"
+    return matching[0]
+
+
+def readme_gitleaks_toml() -> str:
+    """The `.gitleaks.toml` example of the README, so that the example is the one tested."""
+    section = read_repo_text("README.md").split("### Scanning for committed secrets", 1)[1]
+    return textwrap.dedent(FENCED_TOML.search(section).group(1))
 
 
 def repo_yaml_files() -> list[str]:
@@ -127,7 +173,7 @@ class ActionTest(unittest.TestCase):
         self.assertNotIn("continue-on-error", step)
 
     def test_each_tool_is_pinned_in_one_place(self) -> None:
-        for pattern in (ACTIONLINT_IMAGE, ZIZMOR_ACTION):
+        for pattern in (ACTIONLINT_IMAGE, ZIZMOR_ACTION, re.compile(GITLEAKS_IMAGE)):
             holders = [
                 path for path in repo_yaml_files() if pattern.search(read_repo_text(path))
             ]
@@ -140,6 +186,221 @@ class ActionTest(unittest.TestCase):
         self.assertEqual("", action["inputs"]["zizmor-config"]["default"])
         self.assertRegex(zizmor_step()["with"]["config"], DEFAULT_POLICY_EXPRESSION)
         self.assertTrue((REPO_ROOT / ACTION_DIR / "zizmor.yml").is_file())
+
+
+class SecretScanStepTest(unittest.TestCase):
+    """What the action says about the scan; `SecretScanBehaviourTest` runs it."""
+
+    def test_the_image_is_pinned_by_tag_and_digest(self) -> None:
+        image = secret_scan_step()["env"]["GITLEAKS_IMAGE"]
+
+        self.assertRegex(image, GITLEAKS_PIN)
+
+    def test_the_pin_carries_the_hint_the_fleet_renovate_reads(self) -> None:
+        text = read_repo_text(ACTION)
+        image = secret_scan_step()["env"]["GITLEAKS_IMAGE"]
+        lines = text.splitlines()
+        pinned = [i for i, line in enumerate(lines) if "GITLEAKS_IMAGE:" in line]
+
+        self.assertEqual(1, len(pinned))
+        self.assertEqual(GITLEAKS_RENOVATE_HINT, lines[pinned[0] - 1].strip())
+        self.assertRegex(ACTION, FLEET_DOCKER_PIN_FILES)
+        read_by_renovate = [m.groupdict() for m in FLEET_DOCKER_PIN_MANAGER.finditer(text)]
+        tag_and_digest = image.removeprefix(f"{GITLEAKS_IMAGE}:")
+        self.assertEqual(
+            [
+                {
+                    "datasource": "docker",
+                    "depName": GITLEAKS_IMAGE,
+                    "currentValue": tag_and_digest.split("@")[0],
+                    "currentDigest": tag_and_digest.split("@")[1],
+                }
+            ],
+            read_by_renovate,
+        )
+
+    def test_the_cli_runs_from_its_image_and_not_from_the_paid_action(self) -> None:
+        # gitleaks/gitleaks-action needs a paid licence for an organisation.
+        for path in repo_yaml_files():
+            with self.subTest(file=path):
+                self.assertNotRegex(
+                    read_repo_text(path), r"uses:\s*gitleaks/gitleaks-action"
+                )
+
+    def test_every_secret_is_redacted_and_any_finding_fails_the_step(self) -> None:
+        command = secret_scan_step()["run"]
+
+        self.assertIn("--redact=100", command)
+        self.assertNotRegex(command, r"--redact(?!=100\b)")
+        self.assertIn("--exit-code=1", command)
+        self.assertNotIn("continue-on-error", secret_scan_step())
+
+    def test_the_findings_are_printed_without_their_values(self) -> None:
+        command = secret_scan_step()["run"]
+
+        # Without --verbose gitleaks prints no finding at all, only a count.
+        self.assertIn("--verbose", command)
+        for report in ("--report-path", " -r ", "--report-format", " -f "):
+            with self.subTest(flag=report):
+                self.assertNotIn(report, command)
+
+    def test_the_tree_is_read_through_a_read_only_mount_with_no_network(self) -> None:
+        command = secret_scan_step()["run"]
+
+        self.assertIn("--network none", command)
+        self.assertIn('-v "$PWD:/repo:ro" -w /repo', command)
+        self.assertRegex(command, r'"\$GITLEAKS_IMAGE"\s+dir\s')
+        self.assertTrue(command.rstrip().endswith(" ."), "scans the checkout's root")
+
+    def test_the_scan_holds_no_credential(self) -> None:
+        step = secret_scan_step()
+
+        self.assertEqual({"GITLEAKS_IMAGE"}, set(step["env"]))
+        self.assertNotRegex(read_repo_text(ACTION), r"\$\{\{\s*secrets\.")
+        self.assertNotIn("GITHUB_TOKEN", read_repo_text(ACTION))
+
+    def test_it_runs_after_actionlint_and_zizmor_and_whatever_they_did(self) -> None:
+        action_steps = steps(read_repo_yaml(ACTION)["runs"])
+
+        self.assertEqual(
+            [step_running(read_repo_yaml(ACTION), "actionlint"), zizmor_step(), secret_scan_step()],
+            action_steps,
+        )
+        self.assertRegex(
+            secret_scan_step()["if"],
+            r"^\$\{\{\s*!cancelled\(\)\s*&&\s*inputs\.secret-scan\s*!=\s*'false'\s*\}\}$",
+        )
+
+    def test_a_caller_opts_out_with_false_and_any_other_value_keeps_the_scan(self) -> None:
+        # `!= 'false'` and not `== 'true'`: a mistyped value must not switch the scan off.
+        condition = secret_scan_step()["if"]
+
+        self.assertIn("!= 'false'", condition)
+        self.assertNotIn("== 'true'", condition)
+
+    def test_the_action_input_is_on_by_default(self) -> None:
+        secret_scan = read_repo_yaml(ACTION)["inputs"]["secret-scan"]
+
+        self.assertEqual("true", secret_scan["default"])
+        self.assertIs(False, secret_scan["required"])
+        self.assertTrue(secret_scan["description"].strip())
+
+
+class SecretScanBehaviourTest(unittest.TestCase):
+    """Runs the action's own command, with its pinned image, on a temporary checkout."""
+
+    def scan(self, files: dict[str, str]) -> tuple[subprocess.CompletedProcess, Path]:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for name, content in files.items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text(content, encoding="utf-8")
+        step = secret_scan_step()
+        try:
+            completed = subprocess.run(
+                ["bash", "-c", step["run"]],
+                cwd=root,
+                env={**os.environ, **step["env"], "PWD": str(root)},
+                capture_output=True,
+                text=True,
+                timeout=300,
+                check=False,
+            )
+        except FileNotFoundError:
+            raise RuntimeError(
+                "These tests need bash and Docker on PATH: they run the secret scan of the "
+                "action with its pinned image. The GitHub runner image ships both. They "
+                "fail rather than skip without them."
+            ) from None
+        return completed, root
+
+    @staticmethod
+    def output(completed: subprocess.CompletedProcess) -> str:
+        return completed.stdout + completed.stderr
+
+    def test_a_committed_token_fails_the_scan_and_names_the_rule_and_the_file(self) -> None:
+        completed, _ = self.scan({"settings.txt": f"token = {FAKE_GITHUB_TOKEN}\n"})
+
+        self.assertEqual(1, completed.returncode, self.output(completed))
+        self.assertIn("RuleID:      github-pat", self.output(completed))
+        self.assertIn("File:        settings.txt", self.output(completed))
+
+    def test_the_log_never_carries_the_secret_or_any_piece_of_it(self) -> None:
+        completed, _ = self.scan({"settings.txt": f"token = {FAKE_GITHUB_TOKEN}\n"})
+
+        printed = self.output(completed)
+        self.assertIn("REDACTED", printed)
+        self.assertNotIn(FAKE_GITHUB_TOKEN, printed)
+        self.assertNotIn(FAKE_GITHUB_TOKEN.removeprefix("ghp_")[:12], printed)
+
+    def test_a_clean_tree_passes(self) -> None:
+        completed, _ = self.scan({"README.md": "# nothing to see\n"})
+
+        self.assertEqual(0, completed.returncode, self.output(completed))
+        self.assertIn("no leaks found", self.output(completed))
+
+    def test_the_scan_leaves_the_checkout_as_it_found_it(self) -> None:
+        completed, root = self.scan({"settings.txt": f"token = {FAKE_GITHUB_TOKEN}\n"})
+
+        self.assertEqual(1, completed.returncode, self.output(completed))
+        self.assertEqual(["settings.txt"], sorted(path.name for path in root.iterdir()))
+
+    def test_the_readme_toml_allows_a_test_fixture(self) -> None:
+        completed, _ = self.scan(
+            {
+                "src/test/resources/fixtures/token.txt": f"token = {FAKE_GITHUB_TOKEN}\n",
+                ".gitleaks.toml": readme_gitleaks_toml(),
+            }
+        )
+
+        self.assertEqual(0, completed.returncode, self.output(completed))
+
+    def test_the_readme_toml_keeps_the_default_rules_for_any_other_path(self) -> None:
+        completed, _ = self.scan(
+            {
+                "src/main/settings.txt": f"token = {FAKE_GITHUB_TOKEN}\n",
+                ".gitleaks.toml": readme_gitleaks_toml(),
+            }
+        )
+
+        self.assertEqual(1, completed.returncode, self.output(completed))
+        self.assertIn("File:        src/main/settings.txt", self.output(completed))
+
+    def test_a_toml_without_extend_replaces_the_default_rules(self) -> None:
+        # The README warns callers to start `.gitleaks.toml` with `[extend] useDefault`. This
+        # pins what that warning is about, so that a gitleaks bump that changes it is seen.
+        without_extend = readme_gitleaks_toml().replace("[extend]\nuseDefault = true\n", "")
+        completed, _ = self.scan(
+            {
+                "src/main/settings.txt": f"token = {FAKE_GITHUB_TOKEN}\n",
+                ".gitleaks.toml": without_extend,
+            }
+        )
+
+        self.assertNotIn("useDefault", without_extend)
+        self.assertEqual(0, completed.returncode, self.output(completed))
+        self.assertIn("no leaks found", self.output(completed))
+
+    def test_a_gitleaks_allow_comment_allows_its_line_only(self) -> None:
+        completed, _ = self.scan(
+            {
+                "allowed.txt": f"token = {FAKE_GITHUB_TOKEN}  # gitleaks:allow\n",
+                "other.txt": f"token = {FAKE_GITHUB_TOKEN}\n",
+            }
+        )
+
+        self.assertEqual(1, completed.returncode, self.output(completed))
+        self.assertIn("File:        other.txt", self.output(completed))
+        self.assertNotIn("allowed.txt", self.output(completed))
+
+    def test_a_fingerprint_in_gitleaksignore_allows_one_finding(self) -> None:
+        completed, _ = self.scan(
+            {
+                "settings.txt": f"token = {FAKE_GITHUB_TOKEN}\n",
+                ".gitleaksignore": "settings.txt:github-pat:1\n",
+            }
+        )
+
+        self.assertEqual(0, completed.returncode, self.output(completed))
 
 
 class DefaultPolicyTest(unittest.TestCase):
@@ -164,13 +425,17 @@ class WorkflowTest(unittest.TestCase):
     def test_workflow_is_reusable_and_only_reusable(self) -> None:
         self.assertEqual(["workflow_call"], list(trigger(read(WORKFLOW))))
 
-    def test_inputs_are_optional_strings_with_the_documented_defaults(self) -> None:
+    def test_inputs_are_optional_with_the_documented_types_and_defaults(self) -> None:
         inputs = trigger(read(WORKFLOW))["workflow_call"]["inputs"]
 
-        self.assertEqual({"zizmor-config", "collect"}, set(inputs))
-        for name, default in (("zizmor-config", ""), ("collect", "default")):
+        self.assertEqual({"zizmor-config", "collect", "secret-scan"}, set(inputs))
+        for name, type_, default in (
+            ("zizmor-config", "string", ""),
+            ("collect", "string", "default"),
+            ("secret-scan", "boolean", True),
+        ):
             with self.subTest(input=name):
-                self.assertEqual("string", inputs[name]["type"])
+                self.assertEqual(type_, inputs[name]["type"])
                 self.assertIs(False, inputs[name]["required"])
                 self.assertEqual(default, inputs[name]["default"])
 
@@ -190,6 +455,7 @@ class WorkflowTest(unittest.TestCase):
             {
                 "zizmor-config": "${{ inputs.zizmor-config }}",
                 "collect": "${{ inputs.collect }}",
+                "secret-scan": "${{ inputs.secret-scan }}",
             },
             audit["with"],
         )

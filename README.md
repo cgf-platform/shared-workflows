@@ -27,14 +27,15 @@ its path as it is.
 | Release | a person, `X.Y.Z` | `image-release` | `image-release` |
 
 Every generic check lives once, inside the path: the workflow audit (actionlint and
-zizmor) in both validate workflows, and the image scan before any push, which
-`app-validate` runs on the pull request and the publish workflows run before the push.
+zizmor) and the [scan for committed secrets](#scanning-for-committed-secrets) (gitleaks) in
+both validate workflows, and the image scan before any push, which `app-validate` runs on
+the pull request and the publish workflows run before the push.
 [`main-guard`](#guarding-main-on-the-free-plan) and
 [`registry-cleanup`](#keeping-the-registry-within-the-free-plan) complete every path on
 GitHub's free plan. Dependency vulnerabilities stay with the fleet Renovate's OSV alerts.
 Published images are signed, and checked at release. Verifying signatures at admission in
-the cluster (Kyverno) and scanning for committed secrets (gitleaks) are not done here:
-they are [roadmap §4.5, "Supply chain"][roadmap] of `platform-gitops`.
+the cluster (Kyverno) is not done here: it is [roadmap §4.5, "Supply chain"][roadmap] of
+`platform-gitops`.
 
 **Use a path as it is.** A job in a product's workflow that is not a call to this repo
 must be specific to the product, and starts with a comment that says why:
@@ -276,7 +277,8 @@ run. Call this workflow from `pull_request` only, never `pull_request_target`.
 
 Beside the build it runs the [workflow audit](#inputs) over the caller's own workflows and
 actions, on every pull request, so a service keeps no copy of that job. A pull request that
-introduces an actionlint or zizmor finding fails validation. The audit asks for
+introduces an actionlint or zizmor finding fails validation. The audit also
+[scans the tree for committed secrets](#scanning-for-committed-secrets). It asks for
 `contents: read`, already part of the grant.
 
 ### Publishing every push to `main`, without a version
@@ -375,7 +377,8 @@ not deployed.
 
 `app-validate` is the pull-request stage of `docker-publish`: the same build, image check,
 scan and gate, without the push, so a vulnerable image fails in the pull request and not
-after the merge. It also runs the app's own verify command and the workflow audit. See
+after the merge. It also runs the app's own verify command and the workflow audit, which
+includes the [scan for committed secrets](#scanning-for-committed-secrets). See
 [A container app](#a-container-app) for its caller.
 
 No secrets, and no write scope: nothing is pushed and no registry login is made. The image
@@ -384,6 +387,45 @@ match no `image-paths` pattern. The weekly run, a merge group and a manual run t
 always scan it, since new vulnerabilities are published without any change, and without
 `image-paths` it is built every time. The caller sets its own `concurrency`. Call it from
 `pull_request`, never `pull_request_target`.
+
+### Scanning for committed secrets
+
+The workflow audit of both validate workflows scans the checked-out tree for passwords,
+keys and tokens with [gitleaks](https://github.com/gitleaks/gitleaks), a third check
+beside actionlint and zizmor. It runs on every pull request, even when an earlier check
+failed, so one run reports all of them, and any finding fails the job. GitHub's free plan
+has no secret scanning on a private repo, and this scan is what stands in for it.
+
+- **What it reads**: the files as checked out, as the Trivy filesystem scan did, not the
+  git history. A secret that was committed and then deleted is not found, and is not safe:
+  rotate it. Findings are printed with their rule, file and line (`RuleID: github-pat`,
+  `File: src/Settings.java`), and never their value: the scan runs with `--redact`, so no
+  secret reaches the log.
+- **How it runs**: the CLI, from its official image `ghcr.io/gitleaks/gitleaks` pinned by
+  tag and digest (the fleet Renovate bumps it), with no network and the checkout mounted
+  read-only. It is not `gitleaks/gitleaks-action`, which needs a paid licence for an
+  organisation. It asks for no permission beyond `contents: read`.
+- **A false positive**, such as a test fixture: put a `.gitleaks.toml` at the root of the
+  repo, and the scan uses it. **Start it with `[extend]` and `useDefault = true`**: a
+  `.gitleaks.toml` without them replaces the default rules, which then find nothing, and
+  the scan passes on a repo full of secrets. Allow the path:
+
+  ```toml
+  [extend]
+  useDefault = true
+
+  [[allowlists]]
+  description = "fake credentials of the parser tests"
+  paths = ['''src/test/resources/fixtures/''']
+  ```
+
+  For one finding, a `.gitleaksignore` at the root lists its `Fingerprint` from the log
+  (`src/test/Fixture.java:generic-api-key:12`), and a `gitleaks:allow` comment on the line
+  allows that line. These files are reviewed with the rest of the pull request, so an
+  exception is a visible decision.
+- **Opt out**: `secret-scan: false` on the call of `service-validate`, `app-validate` or
+  `workflow-audit` skips the scan. Nothing else of the audit changes. Any other value keeps
+  the scan.
 
 ### Guarding `main` on the free plan
 
@@ -516,11 +558,12 @@ calls `service-publish` and `image-release` instead. `service-release` exposes `
 **`service-validate`** — `service-name` (required), `java-version` (empty: read
 `javaVersion` from the service's `gradle.properties`, fall back to `21`),
 `timeout-minutes` (`30`), `zizmor-config` (empty: the default policy of `workflow-audit`,
-below; otherwise a path in the caller's repo). Secrets (optional, read-only): `GPR_USER`,
-`GPR_KEY`. Besides the build, it runs `workflow-audit` (below) over the caller's own
-workflows and actions, so a service no longer keeps a copy of that job; the audit asks for
-`contents: read`, already part of the grant. Callers grant `contents: read`,
-`packages: read` and `actions: read`.
+below; otherwise a path in the caller's repo), `secret-scan` (`true`; `false` skips the
+[scan for committed secrets](#scanning-for-committed-secrets) of the audit). Secrets
+(optional, read-only): `GPR_USER`, `GPR_KEY`. Besides the build, it runs `workflow-audit`
+(below) over the caller's own workflows and actions, so a service no longer keeps a copy of
+that job; the audit asks for `contents: read`, already part of the grant. Callers grant
+`contents: read`, `packages: read` and `actions: read`.
 
 **`service-release`** (deprecated) — `image-name` (required), `version` (required),
 `java-version` (empty, as above), `severity-cutoff` (`high`),
@@ -565,8 +608,8 @@ from the repo root), `node-version` (empty: no Node setup; otherwise the verify 
 after the command), `image-paths` (empty: the image job always runs; otherwise extended
 regular expressions, one per line, matched with `grep -E` against the changed paths; write
 the anchors yourself), `context` (`.`), `image-check`, `severity-cutoff` and
-`vulnerability-exceptions-file` (as `docker-publish`), `zizmor-config` (as
-`service-validate`). No secrets. Callers grant `contents: read`. The image job runs on
+`vulnerability-exceptions-file` (as `docker-publish`), `zizmor-config` and `secret-scan`
+(as `service-validate`). No secrets. Callers grant `contents: read`. The image job runs on
 every event except a pull request whose changes miss `image-paths`: a scheduled call, a
 merge group or a manual run builds and scans the image whatever `image-paths` says.
 
@@ -590,10 +633,13 @@ the workflow refuses any run that is not on `main`, a pull request's included. T
 **`workflow-audit`** — `zizmor-config` (empty: the policy that ships beside the
 [`workflow-audit`](.github/actions/workflow-audit/) action, which hash-pins third-party
 actions and ref-pins this repo's own; otherwise a path in the caller's repo), `collect`
-(`default`, zizmor's `--collect`). Runs actionlint, pinned by digest, then zizmor, over the
-caller's workflows and actions; both report even when the first fails. No secrets.
-Callers grant `contents: read`. The action is the same audit as a step, for a job that
-already has its own checkout.
+(`default`, zizmor's `--collect`), `secret-scan` (`true`: after the two, scan the checked-out
+tree for committed secrets with gitleaks, see
+[Scanning for committed secrets](#scanning-for-committed-secrets); `false` skips it; the
+action takes the strings `true` and `false`). Runs actionlint, pinned by digest, then
+zizmor, over the caller's workflows and actions, then the secret scan; each reports even
+when an earlier one failed. No secrets. Callers grant `contents: read`. The action is the
+same audit as a step, for a job that already has its own checkout.
 
 **`library-validate`** / **`library-publish`** — for Gradle libraries and plugins
 published to GitHub Packages (`build-conventions`, `platform-starters`,
@@ -720,7 +766,7 @@ moving `v2` alias — a moving tag is `@master` with better manners.
     find-healthy-commit/      the newest commit of main that carries dev/healthy, or the one asked for
     validate-release-version/ strict semver check + "release must be new", env-only
     verify-signature/         exact-identity check of a digest's cosign signature and SBOM attestation; can write the SBOM
-    workflow-audit/           actionlint + zizmor over the checkout, with the default zizmor policy
+    workflow-audit/           actionlint + zizmor + gitleaks over the checkout, with the default zizmor policy
   workflows/
     service-validate.yml      PR build and workflow audit, no write scope
     service-publish.yml       every push to main: build once, scan, push main-<sha>, sign, move main
@@ -729,7 +775,7 @@ moving `v2` alias — a moving tag is `@master` with better manners.
     image-release.yml         manual: tag the digest that ran healthy as vX.Y.Z, verified, no rebuild
     main-guard.yml            every push to main: flag commits without a green, merged PR
     registry-cleanup.yml      scheduled: delete main-* images older than 30 days (dry run first)
-    workflow-audit.yml        actionlint + zizmor over the caller's workflows and actions
+    workflow-audit.yml        actionlint + zizmor over the caller's workflows and actions, and a secret scan
     library-validate.yml      PR build for a Gradle library
     library-publish.yml       manual versioned publish of a Gradle library
     service-release.yml       deprecated: build once, scan, SBOM, publish, GitHub Release
@@ -766,7 +812,9 @@ incident. [`ci.yml`](.github/workflows/ci.yml) runs on every pull request:
   [`workflow-audit`](.github/actions/workflow-audit/) action, so a change to the audit is
   audited by itself. Policy:
   [`zizmor.yml`](.github/actions/workflow-audit/zizmor.yml). Inputs, secrets and the actor
-  reach scripts through `env:`, never `${{ }}` interpolation into a `run:` block.
+  reach scripts through `env:`, never `${{ }}` interpolation into a `run:` block. The same
+  action also scans this repo's tree for committed secrets with gitleaks, so the tests
+  that hold a made-up token write it in two pieces.
 - A check that every internal ref, to a composite action or to a reusable workflow, points
   at one version.
 
