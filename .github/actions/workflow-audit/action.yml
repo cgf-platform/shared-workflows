@@ -24,7 +24,8 @@ inputs:
     description: >-
       `true` (default) scans the checked-out tree for committed secrets with gitleaks and
       fails on any finding; a `.gitleaks.toml` at the root of the checkout is the policy
-      (allowlists for test fixtures). `false` skips the scan. Any other value keeps it.
+      (allowlists for test fixtures) and must start with `[extend]` and `useDefault = true`,
+      or the scan fails. `false` skips the scan. Any other value keeps it.
     required: false
     default: "true"
 
@@ -60,16 +61,20 @@ runs:
     # an env var, on the line after the hint, so that the fleet Renovate reads and bumps it:
     # it does not read the `run:` lines. This scans the tree as checked out, files only, as
     # the Trivy filesystem scan did; the history is not scanned. A `.gitleaks.toml` or a
-    # `.gitleaksignore` at the root of the caller's checkout is read. `--redact=100` keeps
-    # every secret out of the log (`--verbose` prints each finding's rule, file and line,
-    # and without it only a count). No network, and the checkout is mounted read-only.
+    # `.gitleaksignore` at the root of the caller's checkout is read. A `.gitleaks.toml`
+    # that does not extend the default rules would replace them and the scan would pass on
+    # anything, so the guard refuses it first, in this step and before gitleaks starts
+    # (the runner's bash runs with `-e`). `--redact=100` keeps every secret out of the log
+    # (`--verbose` prints each finding's rule, file and line, and without it only a count).
+    # No network, and the checkout is mounted read-only.
     - name: Scan for committed secrets
       if: ${{ !cancelled() && inputs.secret-scan != 'false' }}
       shell: bash
       env:
         # renovate: datasource=docker depName=ghcr.io/gitleaks/gitleaks
         GITLEAKS_IMAGE: ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
-      run: >-
-        docker run --rm --network none -v "$PWD:/repo:ro" -w /repo
-        "$GITLEAKS_IMAGE"
-        dir --redact=100 --exit-code=1 --no-banner --no-color --verbose .
+      run: |
+        python3 -I "$GITHUB_ACTION_PATH/gitleaks_config.py"
+        docker run --rm --network none -v "$PWD:/repo:ro" -w /repo \
+          "$GITLEAKS_IMAGE" \
+          dir --redact=100 --exit-code=1 --no-banner --no-color --verbose .

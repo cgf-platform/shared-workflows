@@ -406,9 +406,11 @@ has no secret scanning on a private repo, and this scan is what stands in for it
   read-only. It is not `gitleaks/gitleaks-action`, which needs a paid licence for an
   organisation. It asks for no permission beyond `contents: read`.
 - **A false positive**, such as a test fixture: put a `.gitleaks.toml` at the root of the
-  repo, and the scan uses it. **Start it with `[extend]` and `useDefault = true`**: a
-  `.gitleaks.toml` without them replaces the default rules, which then find nothing, and
-  the scan passes on a repo full of secrets. Allow the path:
+  repo, and the scan uses it. **It must start with `[extend]` and `useDefault = true`**: a
+  `.gitleaks.toml` without them replaces gitleaks' default rules, which then find nothing,
+  and the scan would pass on a repo full of secrets. So the audit refuses such a file, and
+  a file it cannot parse, before gitleaks runs: the step fails with an error on
+  `.gitleaks.toml` that says how to fix it (or opt out, below). Allow the path:
 
   ```toml
   [extend]

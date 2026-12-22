@@ -28,10 +28,15 @@ platform carries it, as planned in `platform-gitops` roadmap §4.5 ("Secret scan
   when actionlint or zizmor failed, so one run reports all three. `--redact` keeps every
   secret out of the log: a finding is printed as its rule, file and line.
 - **A `.gitleaks.toml` at the root of the caller's repo is the scan's policy**, for
-  allowlists of test fixtures. It must start with `[extend]` and `useDefault = true`: a
-  file without them replaces the default rules and the scan finds nothing. A
-  `.gitleaksignore` (fingerprints) and `gitleaks:allow` comments work as gitleaks defines
-  them. The README shows an example.
+  allowlists of test fixtures. It must start with `[extend]` and `useDefault = true`: gitleaks
+  reads a file without them as replacing its default rules, and the scan would find nothing.
+  The audit refuses such a file before gitleaks runs, and a file that is not valid TOML
+  too: the step fails with an error annotation on `.gitleaks.toml` that names the fix
+  (`[extend]` with `useDefault = true`, or `secret-scan: false`). The file is parsed with
+  Python's `tomllib`, by a small script, `gitleaks_config.py`, beside the action. A repo
+  with no `.gitleaks.toml` is scanned with the default rules. A `.gitleaksignore`
+  (fingerprints) and `gitleaks:allow` comments work as gitleaks defines them. The README
+  shows an example.
 - **The optional input `secret-scan`** (default `true`) on `workflow-audit`, on
   `service-validate` and on `app-validate`, which pass it through; the composite action
   takes `true` or `false` as strings. `secret-scan: false` skips the scan and changes

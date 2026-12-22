@@ -115,6 +115,17 @@ def secret_scan_step() -> dict:
     return matching[0]
 
 
+def run_lines(step: dict) -> list[str]:
+    """The commands of a step's `run:`, one per logical line (continuations joined)."""
+    joined = re.sub(r"\\\n\s*", " ", step["run"])
+    return [line.strip() for line in joined.splitlines() if line.strip()]
+
+
+def docker_command() -> str:
+    [command] = [l for l in run_lines(secret_scan_step()) if l.startswith("docker run")]
+    return command
+
+
 def readme_gitleaks_toml() -> str:
     """The `.gitleaks.toml` example of the README, so that the example is the one tested."""
     section = read_repo_text("README.md").split("### Scanning for committed secrets", 1)[1]
@@ -228,7 +239,7 @@ class SecretScanStepTest(unittest.TestCase):
                 )
 
     def test_every_secret_is_redacted_and_any_finding_fails_the_step(self) -> None:
-        command = secret_scan_step()["run"]
+        command = docker_command()
 
         self.assertIn("--redact=100", command)
         self.assertNotRegex(command, r"--redact(?!=100\b)")
@@ -236,7 +247,7 @@ class SecretScanStepTest(unittest.TestCase):
         self.assertNotIn("continue-on-error", secret_scan_step())
 
     def test_the_findings_are_printed_without_their_values(self) -> None:
-        command = secret_scan_step()["run"]
+        command = docker_command()
 
         # Without --verbose gitleaks prints no finding at all, only a count.
         self.assertIn("--verbose", command)
@@ -245,12 +256,24 @@ class SecretScanStepTest(unittest.TestCase):
                 self.assertNotIn(report, command)
 
     def test_the_tree_is_read_through_a_read_only_mount_with_no_network(self) -> None:
-        command = secret_scan_step()["run"]
+        command = docker_command()
 
         self.assertIn("--network none", command)
         self.assertIn('-v "$PWD:/repo:ro" -w /repo', command)
         self.assertRegex(command, r'"\$GITLEAKS_IMAGE"\s+dir\s')
         self.assertTrue(command.rstrip().endswith(" ."), "scans the checkout's root")
+
+    def test_a_config_that_drops_the_default_rules_is_refused_before_the_scan(self) -> None:
+        lines = run_lines(secret_scan_step())
+
+        # Same step, first command: with `-e` a refusal stops the step before gitleaks runs.
+        # `-I` keeps the caller's checkout, the working directory, out of the import path.
+        self.assertEqual(
+            ['python3 -I "$GITHUB_ACTION_PATH/gitleaks_config.py"'], lines[:1]
+        )
+        self.assertEqual(2, len(lines))
+        self.assertTrue(lines[1].startswith("docker run"))
+        self.assertTrue((REPO_ROOT / ACTION_DIR / "gitleaks_config.py").is_file())
 
     def test_the_scan_holds_no_credential(self) -> None:
         step = secret_scan_step()
@@ -297,9 +320,15 @@ class SecretScanBehaviourTest(unittest.TestCase):
         step = secret_scan_step()
         try:
             completed = subprocess.run(
-                ["bash", "-c", step["run"]],
+                # The runner's shell for `shell: bash`, and the variable it sets for an action.
+                ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
                 cwd=root,
-                env={**os.environ, **step["env"], "PWD": str(root)},
+                env={
+                    **os.environ,
+                    **step["env"],
+                    "GITHUB_ACTION_PATH": str(REPO_ROOT / ACTION_DIR),
+                    "PWD": str(root),
+                },
                 capture_output=True,
                 text=True,
                 timeout=300,
@@ -365,9 +394,9 @@ class SecretScanBehaviourTest(unittest.TestCase):
         self.assertEqual(1, completed.returncode, self.output(completed))
         self.assertIn("File:        src/main/settings.txt", self.output(completed))
 
-    def test_a_toml_without_extend_replaces_the_default_rules(self) -> None:
-        # The README warns callers to start `.gitleaks.toml` with `[extend] useDefault`. This
-        # pins what that warning is about, so that a gitleaks bump that changes it is seen.
+    def test_a_toml_without_extend_is_refused_and_gitleaks_never_runs(self) -> None:
+        # gitleaks 8.30.1 reads such a file as replacing its default rules, and the scan then
+        # finds nothing: this is what the guard exists for.
         without_extend = readme_gitleaks_toml().replace("[extend]\nuseDefault = true\n", "")
         completed, _ = self.scan(
             {
@@ -377,8 +406,32 @@ class SecretScanBehaviourTest(unittest.TestCase):
         )
 
         self.assertNotIn("useDefault", without_extend)
-        self.assertEqual(0, completed.returncode, self.output(completed))
-        self.assertIn("no leaks found", self.output(completed))
+        self.assertEqual(1, completed.returncode, self.output(completed))
+        self.assertIn("::error file=.gitleaks.toml", completed.stdout)
+        self.assertNotIn("leaks", completed.stderr, "gitleaks was not started")
+
+    def test_a_toml_that_is_not_toml_is_refused_and_gitleaks_never_runs(self) -> None:
+        completed, _ = self.scan(
+            {
+                "src/main/settings.txt": f"token = {FAKE_GITHUB_TOKEN}\n",
+                ".gitleaks.toml": "[extend\n",
+            }
+        )
+
+        self.assertEqual(1, completed.returncode, self.output(completed))
+        self.assertIn("is not valid TOML", completed.stdout)
+        self.assertNotIn("leaks", completed.stderr, "gitleaks was not started")
+
+    def test_a_good_toml_is_not_in_the_way_of_a_finding(self) -> None:
+        completed, _ = self.scan(
+            {
+                "src/main/settings.txt": f"token = {FAKE_GITHUB_TOKEN}\n",
+                ".gitleaks.toml": "[extend]\nuseDefault = true\n",
+            }
+        )
+
+        self.assertEqual(1, completed.returncode, self.output(completed))
+        self.assertIn("RuleID:      github-pat", self.output(completed))
 
     def test_a_gitleaks_allow_comment_allows_its_line_only(self) -> None:
         completed, _ = self.scan(
