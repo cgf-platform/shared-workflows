@@ -154,7 +154,7 @@ jobs:
 
       - name: Record image facts
         if: ${{ !cancelled() }}
-        uses: cgf-platform/shared-workflows/.github/actions/image-facts@v4.1.0
+        uses: cgf-platform/shared-workflows/.github/actions/image-facts@v5.0.0
         with:
           image-ref: ${{ env.IMAGE }}:${{ env.TAG }}
 
@@ -164,7 +164,7 @@ jobs:
       - name: Run the image check
         id: image-check
         if: ${{ inputs.image-check != '' }}
-        uses: cgf-platform/shared-workflows/.github/actions/image-check@v4.1.0
+        uses: cgf-platform/shared-workflows/.github/actions/image-check@v5.0.0
         with:
           script: ${{ inputs.image-check }}
           image-ref: ${{ env.IMAGE }}:${{ env.TAG }}
@@ -222,7 +222,7 @@ jobs:
           if-no-files-found: error
 
       - name: Gate on vulnerabilities
-        uses: cgf-platform/shared-workflows/.github/actions/vulnerability-gate@v4.1.0
+        uses: cgf-platform/shared-workflows/.github/actions/vulnerability-gate@v5.0.0
         with:
           sarif-file: ${{ steps.scan.outputs.sarif }}
           severity-cutoff: ${{ inputs.severity-cutoff }}
@@ -399,7 +399,7 @@ jobs:
       # is, and the job still succeeds. Any error, from the registry or from GitHub, fails it.
       - name: Decide whether the main alias moves
         id: main-decision
-        uses: cgf-platform/shared-workflows/.github/actions/main-alias@v4.1.0
+        uses: cgf-platform/shared-workflows/.github/actions/main-alias@v5.0.0
         with:
           image: ${{ env.IMAGE }}
           github-token: ${{ github.token }}

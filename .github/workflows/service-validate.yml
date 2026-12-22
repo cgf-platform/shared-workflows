@@ -98,7 +98,7 @@ jobs:
           persist-credentials: false   # validation never pushes; keep the token out of .git/config
 
       - name: Set up JVM build
-        uses: cgf-platform/shared-workflows/.github/actions/setup-jvm@v4.1.0
+        uses: cgf-platform/shared-workflows/.github/actions/setup-jvm@v5.0.0
         with:
           java-version: ${{ inputs.java-version }}
 
@@ -115,7 +115,7 @@ jobs:
       # names are worth surfacing.
       - name: Report tests and coverage
         if: ${{ !cancelled() }}
-        uses: cgf-platform/shared-workflows/.github/actions/jvm-report@v4.1.0
+        uses: cgf-platform/shared-workflows/.github/actions/jvm-report@v5.0.0
         with:
           service-name: ${{ inputs.service-name }}
 
@@ -124,6 +124,6 @@ jobs:
   workflow-audit:
     permissions:
       contents: read
-    uses: cgf-platform/shared-workflows/.github/workflows/workflow-audit.yml@v4.1.0
+    uses: cgf-platform/shared-workflows/.github/workflows/workflow-audit.yml@v5.0.0
     with:
       zizmor-config: ${{ inputs.zizmor-config }}
