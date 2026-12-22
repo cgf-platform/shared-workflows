@@ -1,0 +1,12 @@
+{{- /*
+  The report of the secret scan: one GitHub error annotation per finding, from its rule, file,
+  line and fingerprint, and from nothing else. The fingerprint is what a `.gitleaksignore`
+  lists. Do not print `.Secret`, `.Match`, `.Line` or `.Context`: they hold the secret and the
+  text around it, and a test fails when this template reads any other field.
+
+  `File` and `RuleID` come from the caller's tree and config, so every value is escaped as
+  GitHub's workflow commands ask: `%`, then the line breaks, and in a property `:` and `,`.
+*/ -}}
+{{ range . -}}
+::error file={{ .File | replace "%" "%25" | replace "\r" "%0D" | replace "\n" "%0A" | replace ":" "%3A" | replace "," "%2C" }},line={{ .StartLine }},title=gitleaks {{ .RuleID | replace "%" "%25" | replace "\r" "%0D" | replace "\n" "%0A" | replace ":" "%3A" | replace "," "%2C" }}::{{ printf "gitleaks rule %s matched a secret here, which is not shown. To allow it, list the fingerprint %s in .gitleaksignore." .RuleID .Fingerprint | replace "%" "%25" | replace "\r" "%0D" | replace "\n" "%0A" }}
+{{ end -}}

@@ -1,7 +1,8 @@
 name: workflow-audit
 
-# actionlint and zizmor over the caller's workflows and composite actions: the job that
-# used to be copied into every repo. Read-only, and the checkout keeps no credential.
+# actionlint and zizmor over the caller's workflows and composite actions, then a gitleaks
+# scan of the checked-out tree for committed secrets: the job that used to be copied into
+# every repo. Read-only, and the checkout keeps no credential.
 #
 # Callers grant exactly:
 #   permissions:
@@ -9,6 +10,8 @@ name: workflow-audit
 #
 # `zizmor-config` names a policy file in the caller's repo; empty uses the policy that
 # ships with the audit action (third-party actions pinned by full commit SHA).
+# `secret-scan: false` skips the secret scan; a `.gitleaks.toml` at the root of the caller's
+# repo is its policy (allowlists for test fixtures).
 
 on:
   workflow_call:
@@ -26,6 +29,14 @@ on:
         required: false
         type: string
         default: default
+      secret-scan:
+        description: >-
+          Scan the checked-out tree for committed secrets with gitleaks, and fail on any
+          finding. `false` skips the scan; a `.gitleaks.toml` at the root of the repo is
+          its policy.
+        required: false
+        type: boolean
+        default: true
 
 # Default deny; the job below opts back into exactly what it needs.
 permissions: {}
@@ -48,3 +59,4 @@ jobs:
         with:
           zizmor-config: ${{ inputs.zizmor-config }}
           collect: ${{ inputs.collect }}
+          secret-scan: ${{ inputs.secret-scan }}

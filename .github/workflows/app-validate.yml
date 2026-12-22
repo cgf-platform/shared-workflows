@@ -91,6 +91,14 @@ on:
         required: false
         type: string
         default: ""
+      secret-scan:
+        description: >-
+          Scan the checked-out tree for committed secrets with gitleaks, as part of the
+          workflow audit, and fail on any finding. `false` skips the scan; a
+          `.gitleaks.toml` at the root of the repo is its policy.
+        required: false
+        type: boolean
+        default: true
 
 # Default deny; each job opts back into exactly what it needs.
 permissions: {}
@@ -299,3 +307,4 @@ jobs:
     uses: cgf-platform/shared-workflows/.github/workflows/workflow-audit.yml@v5.0.0
     with:
       zizmor-config: ${{ inputs.zizmor-config }}
+      secret-scan: ${{ inputs.secret-scan }}

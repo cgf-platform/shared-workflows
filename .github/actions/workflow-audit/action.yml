@@ -1,10 +1,10 @@
 name: Workflow audit
 description: >-
   Audits the workflows and composite actions of the checked-out repo with actionlint
-  (which also runs shellcheck over every `run:`) and zizmor, a security audit. The job
-  fails when either finds something; zizmor still runs after an actionlint failure, so
-  one run reports both. The caller checks the repo out first, with
-  `persist-credentials: false`.
+  (which also runs shellcheck over every `run:`) and zizmor, a security audit, then scans
+  the checked-out tree for committed secrets with gitleaks. The job fails when any of the
+  three finds something; each still runs after an earlier one failed, so one run reports
+  all of them. The caller checks the repo out first, with `persist-credentials: false`.
 
 inputs:
   zizmor-config:
@@ -20,6 +20,14 @@ inputs:
       `dependabot`, as zizmor's own `--collect`.
     required: false
     default: default
+  secret-scan:
+    description: >-
+      `true` (default) scans the checked-out tree for committed secrets with gitleaks and
+      fails on any finding; a `.gitleaks.toml` at the root of the checkout is the policy
+      (allowlists for test fixtures) and must start with `[extend]` and `useDefault = true`,
+      or the scan fails. `false` skips the scan. Any other value keeps it.
+    required: false
+    default: "true"
 
 runs:
   using: composite
@@ -47,3 +55,36 @@ runs:
         advanced-security: false
         annotations: true
         config: ${{ inputs.zizmor-config || format('{0}/zizmor.yml', github.action_path) }}
+
+    # gitleaks, from its own image, pinned by tag and digest: the CLI is MIT, while
+    # gitleaks/gitleaks-action needs a paid licence for an organisation. The image sits in
+    # an env var, on the line after the hint, so that the fleet Renovate reads and bumps it:
+    # it does not read the `run:` lines. This scans the tree as checked out, files only, as
+    # the Trivy filesystem scan did; the history is not scanned. A `.gitleaks.toml` or a
+    # `.gitleaksignore` at the root of the caller's checkout is read. A `.gitleaks.toml`
+    # that does not extend the default rules would replace them and the scan would pass on
+    # anything, so the guard refuses it first, in this step and before gitleaks starts
+    # (the runner's bash runs with `-e`); it refuses a `.gitleaks.json` or another sibling
+    # config too, which gitleaks' loader would read before the `.toml`, and gitleaks is
+    # given the file that was checked with `--config`, which outranks any other source. A finding is printed by findings.tmpl, as an error
+    # annotation with its rule, file, line and fingerprint and nothing else: not `--verbose`,
+    # which prints the text around a finding and redacts only that finding's own secret, so
+    # a neighbouring secret reaches the log. `--redact=100` stays as a second guard. No
+    # network, and the checkout is mounted read-only.
+    - name: Scan for committed secrets
+      if: ${{ !cancelled() && inputs.secret-scan != 'false' }}
+      shell: bash
+      env:
+        # renovate: datasource=docker depName=ghcr.io/gitleaks/gitleaks
+        GITLEAKS_IMAGE: ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+      run: |
+        python3 -I "$GITHUB_ACTION_PATH/gitleaks_config.py"
+        config=()
+        if [ -e .gitleaks.toml ]; then
+          config=(--config /repo/.gitleaks.toml)
+        fi
+        docker run --rm --network none \
+          -v "$PWD:/repo:ro" -v "$GITHUB_ACTION_PATH/findings.tmpl:/findings.tmpl:ro" -w /repo \
+          "$GITLEAKS_IMAGE" \
+          dir "${config[@]}" --redact=100 --exit-code=1 --no-banner --no-color \
+          --report-format template --report-template /findings.tmpl --report-path - .
