@@ -184,8 +184,7 @@ jobs:
 ### A container app
 
 The same five files. `guard.yml` and `registry-cleanup.yml` are the JVM service's, with
-the app's own `package-name`; `release.yml` is the JVM service's with
-`publish-workflow: docker-publish`. The other two differ.
+the app's own `package-name`. The other three differ.
 
 `.github/workflows/validate.yml`, on every pull request and weekly, with no write scope:
 
@@ -231,6 +230,32 @@ jobs:
     with:
       image-name: web-app
       image-check: scripts/verify-image.sh
+```
+
+`.github/workflows/release.yml`, run by hand from `main` by the person who releases, with
+no secrets:
+
+```yaml
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version: { description: "Version, 1.2.3", required: true }
+      commit: { description: "Commit to release (empty: the newest that ran healthy)", required: false, default: "" }
+
+jobs:
+  release:
+    permissions:
+      contents: write
+      packages: write
+      statuses: read
+    uses: cgf-platform/shared-workflows/.github/workflows/image-release.yml@v5.0.0
+    with:
+      image-name: web-app
+      version: ${{ inputs.version }}
+      commit: ${{ inputs.commit }}
+      publish-workflow: docker-publish
 ```
 
 ## The paths in detail
@@ -387,9 +412,10 @@ only when it was last updated more than `max-age-days` (30) ago and it is one of
 things. The first is a version whose tags are all `main-*`, or that has none. The second is
 the cosign signature and SBOM attestation of an image that is not kept: tagged
 `sha256-<image digest>`, with `:` as `-` (the older `.sig`, `.att` and `.sbom` tags too).
-An image it deletes takes its signature with it in the same run, after the image, and so
-does an image that is not in the package at all. A signature too young to delete waits for
-a later run, and the signature of an image that is kept, a release included, stays. It is
+An image it deletes takes its signature with it in the same run, after the image. The
+signature of an image that is no longer in the package at all is deleted in the same run
+too. A signature too young to delete waits for a later run, and the signature of an image
+that is kept, a release included, stays. It is
 a dry run unless `dry-run: false`: the run summary lists what would go and nothing is
 deleted. Switching to real deletion is a separate, later step, once a dry run's summary
 has been read and the Admin role below checked:
@@ -455,7 +481,7 @@ before the tag copy can be re-run. If the `release` job fails after the copy, th
 tag names the verified digest and a re-run is refused, because the tag exists. Recover by
 hand: create the GitHub Release at the released commit (the `check` job's log names the
 commit and the digest), with the SBOM of that run's `sbom-release-<run id>-<attempt>`
-artifact, or release the next version:
+artifact (kept 7 days), or release the next version:
 
 ```bash
 gh release create vX.Y.Z path/to/sbom.spdx.json \
@@ -478,31 +504,12 @@ that is new, or moves, uses the golden path above instead.
 | `docker-release` (the same for a Dockerfile app) | `docker-publish`, then `image-release`; it also pushes with no scan, which retirement closes |
 | `service-promote` (writes the deploy ledger) | the cluster pulling the digest (Argo CD and its image updater); `image-release` cuts the version |
 
-`service-release` is called like this, with the permissions it has always needed:
-
-```yaml
-name: Release
-
-on:
-  push:
-    branches: [ master ]
-
-jobs:
-  release:
-    permissions:
-      contents: read
-      packages: write
-      security-events: write
-      actions: read
-    uses: cgf-platform/shared-workflows/.github/workflows/service-release.yml@v5.0.0
-    with:
-      image-name: order-service
-    secrets:
-      GPR_USER: ${{ secrets.GPR_USER }}
-      GPR_KEY: ${{ secrets.GPR_KEY }}
-```
-
-It exposes `digest` and `image` as outputs. Consume the digest; never a tag.
+The callers of these three are Dineroo's and keep the form they have in v4. The
+permissions, inputs and secrets each one needs are in the "Callers must grant" comment at
+the head of its workflow file (for `service-release`,
+`.github/workflows/service-release.yml`), not repeated here: a product that adopts a path
+calls `service-publish` and `image-release` instead. `service-release` exposes `digest` and
+`image` as outputs; consume the digest, never a tag.
 
 ## Inputs
 
