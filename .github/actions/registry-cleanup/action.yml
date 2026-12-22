@@ -1,11 +1,11 @@
 name: Registry cleanup
 description: >-
-  Deletes the versions of an organisation's GHCR container package that are older than
-  max-age-days and tagged only `main-*` (or untagged), or that are the cosign signature of
-  an image that is not kept; never a version with any other tag, the signature of a kept
-  image, the most recent image whose commit carries `dev/healthy`, or a manifest a kept
-  image index references. A dry run (the default) only lists them. Reading image
-  indexes needs a prior `docker login ghcr.io`.
+  Deletes the versions of an organisation's GHCR container package that were last updated
+  more than max-age-days ago and that are either tagged only `main-*` (or untagged) or the
+  cosign signature of an image that is not kept; never a version with any other tag, the
+  signature of a kept image, the most recent image whose commit carries `dev/healthy`, or
+  a manifest a kept image index references. A dry run (the default) only lists them.
+  Reading image indexes needs a prior `docker login ghcr.io`.
 
 inputs:
   package-name:

@@ -8,11 +8,13 @@ signature tags of an image that is not kept, or they have none.
 
 A signature tag is what cosign gives the signatures and the SBOM attestation of an image on
 GHCR: `sha256-<64 lowercase hex>` (the image's digest with `:` as `-`), or that with `.sig`,
-`.att` or `.sbom` for the older layout. Its version is an index of its own, tagged apart
-from the image, so it would outlive the image for ever. It is disposable once the image it
-names is not kept in this run: deleted by this run, or not in the package at all. Deleting
-an image therefore deletes its signature in the same run, after the image (a signature
-version too young to delete waits for a later one). Any other tag shape, such as 63 hex digits, upper case or
+`.att` or `.sbom` for the older layout. With the plain `sha256-<hex>` tag its version is an
+index of its own, tagged apart from the image; with a `.sig`, `.att` or `.sbom` suffix it
+is a single manifest whose layers are the signatures. Either way it is a version of its own
+and would outlive the image for ever. It is disposable once the image it names is not kept
+in this run: deleted by this run, or not in the package at all. Deleting an image therefore
+deletes its signature in the same run, after the image (a signature version too young to
+delete waits for a later one). Any other tag shape, such as 63 hex digits, upper case or
 another suffix, is not a signature tag and keeps the version.
 
 Never deleted, whatever their age:
@@ -113,6 +115,10 @@ def is_disposable(version: dict, kept_digests: set[str]) -> bool:
 
 
 def is_disposable_tag(tag: str, kept_digests: set[str]) -> bool:
+    """A `main-*` tag, or the signature tag of an image whose digest is not in `kept_digests`.
+
+    Any other tag, a lookalike of a signature tag included, is not disposable.
+    """
     if tag.startswith(DISPOSABLE_TAG_PREFIX):
         return True
     signature = SIGNATURE_TAG.fullmatch(tag)
