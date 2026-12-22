@@ -597,6 +597,16 @@ class SecretScanBehaviourTest(unittest.TestCase):
         self.assertIn("title=gitleaks github-pat::", completed.stdout)
         self.assertNotIn("no leaks found", self.output(completed))
 
+    def test_a_lone_sibling_config_is_not_a_policy_and_the_default_rules_apply(self) -> None:
+        # Without a `.gitleaks.toml` the step passes no `--config`, so it relies on gitleaks
+        # not searching the tree for another file: a gitleaks bump that did would turn this red.
+        completed, _ = self.scan(
+            {"settings.txt": f"token = {FAKE_GITHUB_TOKEN}\n", ".gitleaks.json": 'title = "x"\n'}
+        )
+
+        self.assertEqual(1, completed.returncode, self.output(completed))
+        self.assertIn("title=gitleaks github-pat::", completed.stdout)
+
     def test_a_policy_in_the_runner_environment_does_not_reach_gitleaks(self) -> None:
         completed, _ = self.scan(
             {"settings.txt": f"token = {FAKE_GITHUB_TOKEN}\n"},
