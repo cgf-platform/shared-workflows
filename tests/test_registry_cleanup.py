@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import io
+import itertools
 import json
 import os
 import sys
@@ -38,6 +39,11 @@ def digest(n: int) -> str:
 
 def sha(n: int) -> str:
     return f"{n:040x}"
+
+
+def signature_tag(n: int, suffix: str = "") -> str:
+    """The tag cosign gives on GHCR to the signatures of image `n`: its digest with `:` as `-`."""
+    return digest(n).replace(":", "-") + suffix
 
 
 def stamp(moment: datetime) -> str:
@@ -136,6 +142,92 @@ class SelectDeletionsTest(unittest.TestCase):
         selected = cleanup.select_deletions(versions, {digest(6)}, NOW)
 
         self.assertEqual([digest(2), digest(4)], names(selected))
+
+    # -- signatures follow their image -------------------------------------------------
+
+    def test_signature_of_a_kept_image_is_kept(self) -> None:
+        cases = {
+            "image protected": (version(1, [f"main-{sha(1)}"], 90), {digest(1)}),
+            "image young": (version(1, [f"main-{sha(1)}"], 5), set()),
+        }
+        for name, (image, protected) in cases.items():
+            with self.subTest(name):
+                signature = version(2, [signature_tag(1)], 90)
+
+                self.assertEqual([], cleanup.select_deletions([image, signature], protected, NOW))
+
+    def test_signature_of_a_deleted_image_is_deleted(self) -> None:
+        # Whichever comes first in the listing: the signature is newer, so GHCR lists it first.
+        image, signature = version(1, [f"main-{sha(1)}"], 90), version(2, [signature_tag(1)], 90)
+        for name, listing in {"image first": [image, signature], "signature first": [signature, image]}.items():
+            with self.subTest(name):
+                selected = cleanup.select_deletions(listing, set(), NOW)
+
+                self.assertEqual(names(listing), names(selected))
+
+    def test_signature_whose_subject_is_gone_is_deleted(self) -> None:
+        orphan_signature = version(1, [signature_tag(9)], 90)
+
+        self.assertEqual([orphan_signature], cleanup.select_deletions([orphan_signature], set(), NOW))
+
+    def test_legacy_sig_and_att_tags_follow_their_subject(self) -> None:
+        for suffix in (".sig", ".att", ".sbom"):
+            with self.subTest(suffix):
+                signature = version(2, [signature_tag(1, suffix)], 90)
+                deleted_image = version(1, [f"main-{sha(1)}"], 90)
+                kept_image = version(1, [f"main-{sha(1)}"], 5)
+
+                self.assertEqual([deleted_image, signature], cleanup.select_deletions([deleted_image, signature], set(), NOW))
+                self.assertEqual([], cleanup.select_deletions([kept_image, signature], set(), NOW))
+                self.assertEqual([signature], cleanup.select_deletions([signature], set(), NOW))
+
+    def test_signature_of_a_release_is_kept(self) -> None:
+        cases = {
+            "release only": version(1, ["v1.2.3"], 400),
+            "release of a main image": version(1, [f"main-{sha(1)}", "v1.2.3"], 400),
+        }
+        for name, release in cases.items():
+            with self.subTest(name):
+                signature = version(2, [signature_tag(1)], 400)
+
+                self.assertEqual([], cleanup.select_deletions([release, signature], set(), NOW))
+
+    def test_young_signature_of_a_deleted_image_waits(self) -> None:
+        image, signature = version(1, [f"main-{sha(1)}"], 90), version(2, [signature_tag(1)], 5)
+
+        self.assertEqual([image], cleanup.select_deletions([image, signature], set(), NOW))
+
+    def test_signature_lookalike_tags_are_kept(self) -> None:
+        # The subject is not in the listing: any of these that read as a signature tag would go.
+        hex_digest = f"{0xabc:064x}"
+        lookalikes = {
+            "63 hex digits": f"sha256-{hex_digest[1:]}",
+            "65 hex digits": f"sha256-0{hex_digest}",
+            "uppercase hex": f"sha256-{hex_digest.upper()}",
+            "unknown suffix": f"sha256-{hex_digest}.foo",
+            "doubled suffix": f"sha256-{hex_digest}.sig.sig",
+            "trailing newline": f"sha256-{hex_digest}\n",
+            "prefixed": f"x-sha256-{hex_digest}",
+            "colon, not dash": f"sha256:{hex_digest}",
+        }
+        for name, tag in lookalikes.items():
+            with self.subTest(name):
+                lookalike = version(1, [tag], 90)
+
+                self.assertEqual([], cleanup.select_deletions([lookalike], set(), NOW))
+
+    def test_signature_tag_beside_another_tag_keeps_the_version(self) -> None:
+        for other in ("v1.2.3", "latest"):
+            with self.subTest(other):
+                tagged = version(1, [signature_tag(9), other], 90)
+
+                self.assertEqual([], cleanup.select_deletions([tagged], set(), NOW))
+
+    def test_signature_tag_beside_a_main_tag_follows_its_subject(self) -> None:
+        kept_subject, mixed = version(9, [f"main-{sha(9)}"], 5), version(1, [f"main-{sha(1)}", signature_tag(9)], 90)
+
+        self.assertEqual([], cleanup.select_deletions([kept_subject, mixed], set(), NOW))
+        self.assertEqual([mixed], cleanup.select_deletions([mixed], set(), NOW))
 
 
 class FakeGitHub:
@@ -511,6 +603,135 @@ class MainTest(unittest.TestCase):
         self.assertEqual(1, result.exit_code)
         self.assertEqual([], result.api.deleted_ids())
         self.assertIn("::error title=Registry cleanup failed::", result.stdout)
+
+    # -- signatures ------------------------------------------------------------------
+
+    def test_signature_of_a_deleted_image_goes_with_it_and_before_the_manifests(self) -> None:
+        # Image, its signature index, the image's platform manifest and the signature's bundle.
+        image, signature = self.v(1, [f"main-{sha(1)}"], 40), self.v(2, [signature_tag(1)], 40)
+        platform, bundle = self.v(3, [], 40), self.v(4, [], 40)
+        routes = {f"GET {VERSIONS}": [bundle, platform, signature, image]}
+        routes.update({f"DELETE {VERSIONS}/{v['id']}": None for v in (image, signature, platform, bundle)})
+
+        result = self.run_cleanup(
+            routes,
+            DRY_RUN="false",
+            manifests={digest(1): index(digest(3)), digest(2): index(digest(4))},
+        )
+
+        deleted = result.api.deleted_ids()
+        self.assertEqual({image["id"], signature["id"]}, set(deleted[:2]))
+        self.assertEqual({platform["id"], bundle["id"]}, set(deleted[2:]))
+
+    def test_a_signature_index_is_never_deleted_before_its_image_in_the_same_run(self) -> None:
+        # Stopped half-way, a run that deleted the signature first would leave an unsigned image,
+        # which looks like a publication that failed to sign; the other way round it leaves an
+        # orphan signature, which the next run deletes. Whatever order GitHub lists them in.
+        first, second = self.v(1, [f"main-{sha(1)}"], 40), self.v(2, [f"main-{sha(2)}"], 40)
+        first_signature, second_signature = self.v(3, [signature_tag(1)], 40), self.v(4, [signature_tag(2)], 40)
+        by_image = {
+            first["id"]: first_signature["id"],
+            second["id"]: second_signature["id"],
+        }
+        every = [first, second, first_signature, second_signature]
+        routes = {f"DELETE {VERSIONS}/{v['id']}": None for v in every}
+
+        for listing in itertools.permutations(every):
+            with self.subTest(listing=[v["id"] for v in listing]):
+                result = self.run_cleanup({**routes, f"GET {VERSIONS}": list(listing)}, DRY_RUN="false")
+
+                deleted = result.api.deleted_ids()
+                self.assertEqual(sorted(v["id"] for v in every), sorted(deleted))
+                for image_id, signature_id in by_image.items():
+                    self.assertLess(deleted.index(image_id), deleted.index(signature_id))
+
+    def test_images_then_signature_indexes_then_untagged_manifests(self) -> None:
+        image, signature = self.v(1, [f"main-{sha(1)}"], 40), self.v(2, [signature_tag(1)], 40)
+        platform, bundle = self.v(3, [], 40), self.v(4, [], 40)
+        routes = {f"GET {VERSIONS}": [bundle, signature, platform, image]}
+        routes.update({f"DELETE {VERSIONS}/{v['id']}": None for v in (image, signature, platform, bundle)})
+
+        result = self.run_cleanup(
+            routes,
+            DRY_RUN="false",
+            manifests={digest(1): index(digest(3)), digest(2): index(digest(4))},
+        )
+
+        self.assertEqual(
+            [image["id"], signature["id"], bundle["id"], platform["id"]], result.api.deleted_ids()
+        )
+
+    def test_a_signature_whose_image_is_gone_is_deleted_with_the_others(self) -> None:
+        orphan, image = self.v(1, [signature_tag(9)], 40), self.v(2, [f"main-{sha(2)}"], 40)
+        routes = {
+            f"GET {VERSIONS}": [orphan, image],
+            f"DELETE {VERSIONS}/{orphan['id']}": None,
+            f"DELETE {VERSIONS}/{image['id']}": None,
+        }
+
+        result = self.run_cleanup(routes, DRY_RUN="false")
+
+        self.assertEqual({orphan["id"], image["id"]}, set(result.api.deleted_ids()))
+
+    def test_dev_healthy_image_keeps_its_signature(self) -> None:
+        image, signature = self.v(1, [f"main-{sha(1)}"], 40), self.v(2, [signature_tag(1)], 40)
+        bundle, orphan = self.v(3, [], 40), self.v(4, [], 40)
+        routes = {
+            f"GET {VERSIONS}": [orphan, bundle, signature, image],
+            f"GET repos/{REPO}/commits/{sha(1)}/status": healthy(),
+            f"DELETE {VERSIONS}/{signature['id']}": None,
+            f"DELETE {VERSIONS}/{bundle['id']}": None,
+            f"DELETE {VERSIONS}/{orphan['id']}": None,
+        }
+
+        result = self.run_cleanup(routes, DRY_RUN="false", manifests={digest(2): index(digest(3))})
+
+        self.assertEqual([orphan["id"]], result.api.deleted_ids())
+
+    def test_bundles_of_a_kept_signature_index_are_kept(self) -> None:
+        release, signature = self.v(1, ["v1.2.3"], 200), self.v(2, [signature_tag(1)], 200)
+        bundle, orphan = self.v(3, [], 200), self.v(4, [], 200)
+        routes = {
+            f"GET {VERSIONS}": [orphan, bundle, signature, release],
+            f"DELETE {VERSIONS}/{bundle['id']}": None,
+            f"DELETE {VERSIONS}/{orphan['id']}": None,
+        }
+
+        result = self.run_cleanup(routes, DRY_RUN="false", manifests={digest(2): index(digest(3))})
+
+        self.assertEqual([orphan["id"]], result.api.deleted_ids())
+        self.assertIn(f"ghcr.io/{ORG}/{PACKAGE}@{digest(2)}", result.manifest_reads)
+
+    def test_signature_of_an_image_kept_as_a_child_is_kept(self) -> None:
+        # The image is first selected, then found to be a child of the kept release index:
+        # its signature must be un-selected with it, and its bundle protected in turn.
+        release, image = self.v(1, ["v1.2.3"], 200), self.v(2, [f"main-{sha(2)}"], 200)
+        signature, bundle = self.v(3, [signature_tag(2)], 200), self.v(4, [], 200)
+        routes = {
+            f"GET {VERSIONS}": [bundle, signature, image, release],
+            f"DELETE {VERSIONS}/{image['id']}": None,
+            f"DELETE {VERSIONS}/{signature['id']}": None,
+            f"DELETE {VERSIONS}/{bundle['id']}": None,
+        }
+
+        result = self.run_cleanup(
+            routes,
+            DRY_RUN="false",
+            manifests={digest(1): index(digest(2)), digest(3): index(digest(4))},
+        )
+
+        self.assertEqual(0, result.exit_code)
+        self.assertEqual([], result.api.deleted_ids())
+
+    def test_summary_lists_the_signature_it_would_delete(self) -> None:
+        image, signature = self.v(1, [f"main-{sha(1)}"], 40), self.v(2, [signature_tag(1)], 40)
+        routes = {f"GET {VERSIONS}": [signature, image]}
+
+        result = self.run_cleanup(routes)
+
+        self.assertEqual([], result.api.deleted_ids())
+        self.assertIn(f"`{signature_tag(1)}`", result.summary)
+        self.assertIn("signature", result.summary)
 
     # -- bad settings fail closed ----------------------------------------------------
 

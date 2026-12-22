@@ -11,6 +11,161 @@ existing green build. **PATCH** — a fix restoring intended behaviour.
 
 ---
 
+## v5.0.0
+
+One golden path for each kind of product, with the same three stages: validate on the pull
+request, publish on every push to `main`, release a digest that already ran healthy. A JVM
+service uses `service-validate`, `service-publish` and `image-release`; a Dockerfile app
+uses `app-validate`, `docker-publish` and `image-release`. Every generic check lives once,
+inside the path, and every published image is scanned before it is pushed, signed keyless
+and accompanied by its SBOM as a signed attestation. `service-release`, `docker-release`
+and `service-promote` stay for Dineroo's current delivery and are **deprecated**. The
+README carries one complete set of callers for each kind.
+
+**Breaking — why this is MAJOR**
+- **The vulnerability gate fails closed.** A scan that left no report, a report that
+  cannot be read or is not SARIF, one with no `runs`, or a run with no `results` list now
+  fails the gate; until now the gate passed when it found no report. Every workflow that
+  uses the gate is concerned, `service-release` included. A scan that found nothing
+  writes a report whose `results` list is empty, which passes. The `scan-report-check`
+  action, added in v4.1.0 for the publish workflows, is removed, and its checks live in
+  the gate: a caller that used the action directly breaks.
+- **`service-validate` runs the workflow audit on every pull request.** actionlint and
+  zizmor now run over the caller's own workflows and actions, so a pull request that
+  passes today can fail on a finding, and a new check run appears beside the build's. It
+  asks for `contents: read`, already in the grant; a caller that wants another policy
+  passes the new optional `zizmor-config`.
+- **Callers of the publish workflows grant two new permissions**, `id-token: write` and
+  `actions: write`, next to `contents: read` and `packages: write`. A called workflow's
+  permissions are a ceiling, so a caller that grants less fails at startup.
+  `id-token: write` is for the keyless signature and is held by the push job alone;
+  `actions: write` lets that job delete the hand-over artifact.
+- **`service-publish` builds with a pinned builder.** `bootBuildImage` is given `--builder`
+  with the Paketo `builder-noble-java-tiny` pinned by digest (the new input `builder`),
+  which overrides any builder the service's build script sets, so that two builds of one
+  commit use one builder and its buildpacks. The run image is still resolved by tag when
+  the image is built.
+- **A publication that cannot sign or attest its image fails.** After three attempts the
+  job fails, `main-<sha>` is pushed unsigned and `main` stays on the previous image.
+
+**New**
+- **`app-validate`** for Dockerfile apps: the pull-request stage of `docker-publish`. It
+  builds the image once, runs the app's `image-check`, scans and gates it without any
+  push, runs the app's own `verify-command` (with `node-version`, `npm ci` first and a
+  CycloneDX SBOM, artifact `sbom-client-<run id>-<attempt>`), and runs the workflow audit.
+  The image is built unless the event is a pull request whose changes miss `image-paths`
+  (extended regular expressions, one per line): the weekly schedule, a merge group and a
+  manual run always scan it. Callers grant `contents: read` and pass no secrets.
+- **`workflow-audit`**, a reusable workflow and a composite action: actionlint, pinned by
+  digest, then zizmor, both reporting even when the first fails. Inputs `zizmor-config`
+  (default: the policy that ships with the action, which hash-pins third-party actions and
+  ref-pins this repo's own) and `collect`. This repo's `ci.yml` runs it on itself.
+- **`image-release`**: releases a digest that already ran healthy as `vX.Y.Z`, without
+  rebuilding it. It takes a commit of `main` that carries the commit status `dev/healthy`
+  as `success` (default: the newest of the last 100), refuses a version that has a git
+  tag, a registry tag or a GitHub Release, verifies the digest's signature and SBOM
+  attestation against the exact identity of the platform publish workflow, scans the
+  digest again and gates it at `high`, whatever `severity-cutoff` the publication used.
+  Then it copies the tag registry-side, reads it back and creates the GitHub Release at
+  the chosen commit with the verified SBOM attached. Inputs `image-name`, `version`,
+  `commit`, `publish-workflow` (`service-publish` or `docker-publish`) and
+  `exceptions-file`; outputs `digest` and `tag`. Callers grant `contents: write`,
+  `packages: write` and `statuses: read`. A re-run once the registry tag exists is
+  refused: if the job fails after the copy, create the GitHub Release by hand, as the
+  README says.
+- **`verify-signature`** action: checks a digest's keyless signature and SPDX attestation
+  against one exact identity, the platform publish workflow at a release tag of the given
+  major, for the given repository (`cgf-dsi/<name>` or `cgf-studio/<name>`), on a push to
+  `main`, issued by GitHub's OIDC provider. The policy is in `policy.py` with its tests, so
+  that no product writes its own. `sbom-output` writes the verified SBOM to a file.
+- **`find-healthy-commit`** action, used by `image-release`.
+- **`main-alias`** action: `main` moves only forward (below).
+- **Keyless signing and SBOM attestation** in both publish workflows: the push job signs
+  the pushed digest with cosign and attests the SBOM of the scanned image to it, each
+  with three attempts, before `main` moves, so `main`, which the image updater deploys,
+  only names a signed digest. There is no key to store or rotate. The cost is public and
+  permanent, accepted on 21/12/2026: every signature and attestation is an entry in
+  Sigstore's public transparency log (Rekor) carrying the organisation and repository
+  names, the workflow path, the branch, the commit SHA and the time of publication. The
+  images and the code stay private. A signature proves who built an image, not that the
+  code is good.
+- **`registry-cleanup` deletes the signatures of the images it deletes**: the version
+  tagged `sha256-<image digest>` (and the older `.sig`, `.att` and `.sbom` tags), in the
+  same run, after the image, once it is old enough. The signature of an image that is kept
+  stays. The dry run default is unchanged.
+- **`scripts/release.sh`** rewrites and checks the internal references to the reusable
+  workflows (`.github/workflows/<name>.yml@`) as well as to the composite actions.
+- **Tests** for every new script and for the structure of the workflows, among them the
+  order of the publish steps, the read-only validate paths and the signature identity.
+
+**Changed**
+- **The publish workflows push from a separate job.** `build` holds `contents: read` and
+  `packages: read`, no registry login and no write scope: the caller's build, Dockerfile
+  and image check run there, with the read-only `GPR_*` pair for the JVM build. It scans
+  and gates the image, then hands it to `push` as a run artifact
+  (`image-<run id>-<attempt>`, one day). `push`, the only job with a registry credential,
+  runs none of the caller's code: it loads the artifact, refuses to log in unless the
+  image has the ID recorded before the scan, pushes it, signs it, attests its SBOM, moves
+  `main` and deletes the artifact. Outputs `image` and `digest` are unchanged.
+  "Re-run failed jobs" works on a failed publication: `push` finds the artifacts by their
+  IDs, not by name. The push job has 30 minutes.
+- **`main` moves only forward.** Before it moves, the publication reads the commit that
+  `main` names and asks GitHub how the commit it published relates to it. If it is ahead
+  or the same, `main` moves; if it is behind or has diverged, the image is pushed and
+  signed, `main` stays and the job succeeds. A run that finishes late, or is re-run after
+  a newer publication, never puts older code on `main`. After a history rewrite of the
+  default branch `main` may name a commit outside the new history: the publication then
+  leaves it, or fails loudly, and `main` must be repaired by hand (see the README).
+- **The SBOM artifacts are named for their run and attempt**, `sbom-<image-name>.spdx.json`
+  with `-<run id>-<attempt>` appended, so that "Re-run failed jobs" can upload them again.
+- **`docker-publish` and `app-validate` keep the build record 7 days**
+  (`DOCKER_BUILD_RECORD_RETENTION_DAYS`).
+- **Callers pin by release tag.** `service-publish` and `docker-publish` must be called as
+  `@v5.x.y`, never by commit SHA or branch: the signature records the workflow ref as
+  written, and `image-release` accepts only `@refs/tags/v5.<minor>.<patch>`. A SHA or
+  branch gives a valid signature that fails at the first release.
+
+**Fixed**
+- **`image-facts` reads the Java runtime from the current Paketo layout.** It looked in a
+  `bom` that the builder no longer writes, so the JDK-or-JRE row never appeared.
+
+**Deprecated**
+- **`service-release`** (replaced by `service-publish`, then `image-release`),
+  **`docker-release`** (replaced by `docker-publish`, then `image-release`) and
+  **`service-promote`** (replaced by the cluster pulling the digest, and `image-release`
+  for the version). They keep working as in v4 and are removed in the major version that
+  follows the last Dineroo service's move to `platform-gitops`.
+
+**Removed**
+- **`scan-report-check`**: folded into the gate (see Breaking).
+
+**Known issue, unchanged: `docker-release` publishes without a scan.** It is closed by
+retirement, not by a fix: `docker-publish` has the order it lacks.
+
+**Migrating**
+
+A caller of `service-publish` or `docker-publish` grants the two new permissions and
+calls by tag:
+
+```yaml
+jobs:
+  publish:
+    permissions:
+      contents: read
+      packages: write
+      id-token: write   # new: keyless signing of the pushed digest
+      actions: write    # new: delete the hand-over artifact
+    uses: cgf-platform/shared-workflows/.github/workflows/service-publish.yml@v5.0.0
+```
+
+A caller of `service-validate` changes only its tag; read the first run, since the audit
+may report findings in its workflows. Images published by v4.1.0 are unsigned: the first
+release through `image-release` is of an image published by v5. A Dockerfile app that
+built and scanned its image in its own pull-request workflow replaces that job with
+`app-validate`.
+
+---
+
 ## v4.1.0
 
 Two reusable workflows publish an image on every push to `main`, without a version:

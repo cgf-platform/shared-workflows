@@ -1,0 +1,8 @@
+{
+  "config": {
+    "Labels": {
+      "io.buildpacks.build.metadata": "{\"buildpacks\":[{\"id\":\"paketo-buildpacks/ca-certificates\",\"version\":\"3.14.8\"},{\"id\":\"paketo-buildpacks/jvm-vendors\",\"version\":\"1.3.0\"},{\"id\":\"paketo-buildpacks/syft\",\"version\":\"2.44.5\"},{\"id\":\"paketo-buildpacks/executable-jar\",\"version\":\"6.17.9\"},{\"id\":\"paketo-buildpacks/dist-zip\",\"version\":\"5.14.8\"},{\"id\":\"paketo-buildpacks/spring-boot\",\"version\":\"5.42.2\"},{\"id\":\"paketo-buildpacks/image-labels\",\"version\":\"4.14.9\"}]}",
+      "io.buildpacks.lifecycle.metadata": "{\"buildpacks\":[{\"key\":\"paketo-buildpacks/ca-certificates\",\"version\":\"3.14.8\",\"layers\":{\"helper\":{}}},{\"key\":\"paketo-buildpacks/jvm-vendors\",\"version\":\"1.3.0\",\"layers\":{\"helper\":{},\"java-security-properties\":{},\"jre-bellsoft-liberica\":{\"data\":{\"dependency\":{\"id\":\"jre-bellsoft-liberica\",\"name\":\"BellSoft Liberica JRE\",\"version\":\"25.0.5+1.5\"}}}}},{\"key\":\"paketo-buildpacks/syft\",\"version\":\"2.44.5\",\"layers\":{}},{\"key\":\"paketo-buildpacks/executable-jar\",\"version\":\"6.17.9\",\"layers\":{\"classpath\":{}}},{\"key\":\"paketo-buildpacks/dist-zip\",\"version\":\"5.14.8\",\"layers\":{}},{\"key\":\"paketo-buildpacks/spring-boot\",\"version\":\"5.42.2\",\"layers\":{\"helper\":{},\"spring-cloud-bindings\":{},\"web-application-type\":{}}},{\"key\":\"paketo-buildpacks/image-labels\",\"version\":\"4.14.9\",\"layers\":{}}]}"
+    }
+  }
+}

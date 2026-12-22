@@ -1,0 +1,49 @@
+name: Workflow audit
+description: >-
+  Audits the workflows and composite actions of the checked-out repo with actionlint
+  (which also runs shellcheck over every `run:`) and zizmor, a security audit. The job
+  fails when either finds something; zizmor still runs after an actionlint failure, so
+  one run reports both. The caller checks the repo out first, with
+  `persist-credentials: false`.
+
+inputs:
+  zizmor-config:
+    description: >-
+      Path, from the root of the checkout, of the zizmor policy file. Empty uses the
+      policy that ships beside this action: third-party actions pinned by full commit
+      SHA, shared-workflows' own by release tag.
+    required: false
+    default: ""
+  collect:
+    description: >-
+      Which inputs zizmor collects: `default`, `all`, `workflows`, `actions` or
+      `dependabot`, as zizmor's own `--collect`.
+    required: false
+    default: default
+
+runs:
+  using: composite
+  steps:
+    # actionlint 1.7.12, pinned by digest. It also runs shellcheck over every `run:`.
+    - name: Lint workflows
+      shell: bash
+      run: >-
+        docker run --rm -v "$PWD:/repo" -w /repo
+        rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+        -color
+
+    # Security audit of workflows AND composite actions (script injection, unpinned
+    # actions, excessive permissions). This version of zizmor-action runs zizmor as a
+    # native binary on the runner, so the policy beside this action is readable by path.
+    # SARIF upload needs Advanced Security, so findings surface as annotations and a
+    # failed job.
+    - name: Audit workflows and actions
+      if: ${{ !cancelled() }}
+      uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+      with:
+        version: 1.31.1
+        collect: ${{ inputs.collect }}
+        online-audits: false
+        advanced-security: false
+        annotations: true
+        config: ${{ inputs.zizmor-config || format('{0}/zizmor.yml', github.action_path) }}
