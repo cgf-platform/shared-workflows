@@ -334,6 +334,24 @@ class SecretScanStepTest(unittest.TestCase):
         self.assertTrue(lines[-1].startswith("docker run"))
         self.assertTrue((REPO_ROOT / ACTION_DIR / "gitleaks_config.py").is_file())
 
+    def test_gitleaks_reads_the_config_the_guard_checked_and_no_other(self) -> None:
+        lines = run_lines(secret_scan_step())
+
+        # `--config` outranks every other way gitleaks has of finding a policy, among them a
+        # `.gitleaks.json` that its loader tries before `.gitleaks.toml`.
+        self.assertEqual(
+            ["config=()", "if [ -e .gitleaks.toml ]; then", "config=(--config /repo/.gitleaks.toml)", "fi"],
+            lines[1:5],
+        )
+        self.assertEqual("dir", gitleaks_arguments()[0])
+        self.assertIn(' dir "${config[@]}" ', docker_command(), "quoted: an empty list adds nothing")
+
+    def test_no_runner_environment_reaches_the_container(self) -> None:
+        # GITLEAKS_CONFIG and GITLEAKS_CONFIG_TOML would override the policy beside the tree.
+        for flag in ("-e", "--env", "--env-file", "--privileged"):
+            with self.subTest(flag=flag):
+                self.assertNotIn(flag, shlex.split(docker_command()))
+
     def test_the_scan_holds_no_credential(self) -> None:
         step = secret_scan_step()
 
@@ -371,19 +389,30 @@ class SecretScanStepTest(unittest.TestCase):
 class SecretScanBehaviourTest(unittest.TestCase):
     """Runs the action's own command, with its pinned image, on a temporary checkout."""
 
-    def scan(self, files: dict[str, str]) -> tuple[subprocess.CompletedProcess, Path]:
+    def scan(
+        self,
+        files: dict[str, str],
+        *,
+        env: dict[str, str] | None = None,
+        without_guard: bool = False,
+    ) -> tuple[subprocess.CompletedProcess, Path]:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         for name, content in files.items():
             (root / name).parent.mkdir(parents=True, exist_ok=True)
             (root / name).write_text(content, encoding="utf-8")
         step = secret_scan_step()
+        script = step["run"]
+        if without_guard:
+            script = script.split("\n", 1)[1]
+            self.assertNotIn("gitleaks_config.py", script)
         try:
             completed = subprocess.run(
                 # The runner's shell for `shell: bash`, and the variable it sets for an action.
-                ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
+                ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
                 cwd=root,
                 env={
                     **os.environ,
+                    **(env or {}),
                     **step["env"],
                     "GITHUB_ACTION_PATH": str(REPO_ROOT / ACTION_DIR),
                     "PWD": str(root),
@@ -534,6 +563,47 @@ class SecretScanBehaviourTest(unittest.TestCase):
                 "src/main/settings.txt": f"token = {FAKE_GITHUB_TOKEN}\n",
                 ".gitleaks.toml": "[extend]\nuseDefault = true\n",
             }
+        )
+
+        self.assertEqual(1, completed.returncode, self.output(completed))
+        self.assertIn("title=gitleaks github-pat::", completed.stdout)
+
+    def test_a_sibling_config_is_refused_and_gitleaks_never_runs(self) -> None:
+        # gitleaks 8.30.1 loads `.gitleaks.json` before `.gitleaks.toml`, so this tree would
+        # be scanned with no rules at all while the guard had checked the `.toml`.
+        completed, _ = self.scan(
+            {
+                "settings.txt": f"token = {FAKE_GITHUB_TOKEN}\n",
+                ".gitleaks.toml": "[extend]\nuseDefault = true\n",
+                ".gitleaks.json": 'title = "no rules"\n',
+            }
+        )
+
+        self.assertEqual(1, completed.returncode, self.output(completed))
+        self.assertIn("::error file=.gitleaks.json", completed.stdout)
+        self.assertNotIn("leaks", completed.stderr, "gitleaks was not started")
+
+    def test_even_without_the_guard_gitleaks_reads_the_toml_and_not_the_sibling(self) -> None:
+        completed, _ = self.scan(
+            {
+                "settings.txt": f"token = {FAKE_GITHUB_TOKEN}\n",
+                ".gitleaks.toml": "[extend]\nuseDefault = true\n",
+                ".gitleaks.json": 'title = "no rules"\n',
+            },
+            without_guard=True,
+        )
+
+        self.assertEqual(1, completed.returncode, self.output(completed))
+        self.assertIn("title=gitleaks github-pat::", completed.stdout)
+        self.assertNotIn("no leaks found", self.output(completed))
+
+    def test_a_policy_in_the_runner_environment_does_not_reach_gitleaks(self) -> None:
+        completed, _ = self.scan(
+            {"settings.txt": f"token = {FAKE_GITHUB_TOKEN}\n"},
+            env={
+                "GITLEAKS_CONFIG_TOML": 'title = "no rules"\n',
+                "GITLEAKS_CONFIG": "/nonexistent/gitleaks.toml",
+            },
         )
 
         self.assertEqual(1, completed.returncode, self.output(completed))

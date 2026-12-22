@@ -145,6 +145,83 @@ class ConfigThatDropsTheDefaultRulesTest(GuardTestCase):
         self.assertNotIn(FAKE_GITHUB_TOKEN.removeprefix("ghp_")[:12], printed)
 
 
+class SiblingConfigTest(GuardTestCase):
+    """gitleaks hands `.gitleaks.toml` to a loader that tries other extensions first."""
+
+    def check_files(self, files: dict[str, str]) -> tuple[int, str]:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for name, content in files.items():
+            (root / name).write_text(content, encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.chdir(root), contextlib.redirect_stdout(out):
+            code = gitleaks_config.main([])
+        return code, out.getvalue()
+
+    def test_a_sibling_config_is_refused_whatever_its_extension(self) -> None:
+        for name in (".gitleaks.json", ".gitleaks.yaml", ".gitleaks.yml", ".gitleaks.hcl"):
+            with self.subTest(sibling=name):
+                code, printed = self.check_files(
+                    {".gitleaks.toml": "[extend]\nuseDefault = true\n", name: "title = \"x\"\n"}
+                )
+
+                self.assertEqual(1, code, printed)
+                self.assertTrue(printed.startswith(f"::error file={name},"), printed)
+                self.assertIn("sits beside .gitleaks.toml", printed)
+                self.assertIn("remove it", printed)
+                self.assertEqual(1, printed.count("\n"))
+
+    def test_every_extension_the_loader_searches_is_covered(self) -> None:
+        # viper's supported extensions, which gitleaks' loader walks for `.gitleaks`.
+        for extension in (
+            "json", "yaml", "yml", "hcl", "tfvars", "properties", "props", "prop",
+            "dotenv", "env", "ini",
+        ):
+            with self.subTest(extension=extension):
+                self.assertIn(f".gitleaks.{extension}", gitleaks_config.SIBLINGS)
+
+    def test_each_problem_is_reported_once_on_its_own_line(self) -> None:
+        code, printed = self.check_files(
+            {".gitleaks.toml": "title = \"x\"\n", ".gitleaks.json": "title = \"x\"\n"}
+        )
+
+        self.assertEqual(1, code)
+        lines = printed.splitlines()
+        self.assertEqual(2, len(lines), printed)
+        self.assertTrue(lines[0].startswith("::error file=.gitleaks.toml,"))
+        self.assertTrue(lines[1].startswith("::error file=.gitleaks.json,"))
+
+    def test_a_sibling_alone_is_not_read_by_gitleaks_and_passes(self) -> None:
+        # Without `.gitleaks.toml` gitleaks does not look for a config in the tree at all.
+        code, printed = self.check_files({".gitleaks.json": "title = \"x\"\n"})
+
+        self.assertEqual((0, ""), (code, printed))
+
+
+class LazyImportTest(unittest.TestCase):
+    """`tomllib` needs Python 3.11: a repo with no `.gitleaks.toml` must not need it."""
+
+    def test_no_config_file_never_imports_tomllib(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        program = (
+            "import importlib.util, sys\n"
+            "sys.modules['tomllib'] = None  # an import of it now raises ImportError\n"
+            f"spec = importlib.util.spec_from_file_location('g', {str(SCRIPT_PATH)!r})\n"
+            "module = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(module)\n"
+            "sys.exit(module.main([]))\n"
+        )
+        done = subprocess.run(
+            [sys.executable, "-I", "-c", program],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+
+        self.assertEqual((0, ""), (done.returncode, done.stdout), done.stderr)
+
+
 class AnnotationTest(unittest.TestCase):
     def test_data_escapes_what_could_end_or_start_a_workflow_command(self) -> None:
         self.assertEqual("100%25 a%0Ab%0D", gitleaks_config.escape_data("100% a\nb\r"))

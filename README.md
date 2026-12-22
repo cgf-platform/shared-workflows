@@ -413,7 +413,11 @@ has no secret scanning on a private repo, and this scan is what stands in for it
   `.gitleaks.toml` without them replaces gitleaks' default rules, which then find nothing,
   and the scan would pass on a repo full of secrets. So the audit refuses such a file, and
   a file it cannot parse, before gitleaks runs: the step fails with an error on
-  `.gitleaks.toml` that says how to fix it (or opt out, below). Allow the path:
+  `.gitleaks.toml` that says how to fix it (or opt out, below). It refuses a second config
+  beside it too (`.gitleaks.json`, `.gitleaks.yaml` and the other extensions gitleaks'
+  loader tries, which reads `.json` before `.toml`), and it gives gitleaks the checked file
+  with `--config`, so no other file and no environment variable of the runner can change the
+  policy. Allow the path:
 
   ```toml
   [extend]
@@ -428,6 +432,13 @@ has no secret scanning on a private repo, and this scan is what stands in for it
   annotation (`src/test/Fixture.java:generic-api-key:12`), and a `gitleaks:allow` comment on
   the line allows that line. These files are reviewed with the rest of the pull request, so an
   exception is a visible decision.
+- **What it does not see**, as gitleaks is set up:
+  - a file named `.gitleaks.toml`, in any directory, is never scanned, so a secret can sit
+    there unseen;
+  - two findings of one rule on one line share a fingerprint, so one `.gitleaksignore` entry
+    allows both;
+  - archives (`.zip`, `.tar`) are not opened;
+  - the git history is not scanned, only the tree.
 - **Opt out**: `secret-scan: false` on the call of `service-validate`, `app-validate` or
   `workflow-audit` skips the scan. Nothing else of the audit changes. Any other value keeps
   the scan.

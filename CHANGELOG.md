@@ -35,9 +35,12 @@ platform carries it, as planned in `platform-gitops` roadmap §4.5 ("Secret scan
   reads a file without them as replacing its default rules, and the scan would find nothing.
   The audit refuses such a file before gitleaks runs, and a file that is not valid TOML
   too: the step fails with an error annotation on `.gitleaks.toml` that names the fix
-  (`[extend]` with `useDefault = true`, or `secret-scan: false`). The file is parsed with
-  Python's `tomllib`, by a small script, `gitleaks_config.py`, beside the action. A repo
-  with no `.gitleaks.toml` is scanned with the default rules. A `.gitleaksignore`
+  (`[extend]` with `useDefault = true`, or `secret-scan: false`). It refuses a second config
+  beside it as well (`.gitleaks.json` and the other extensions of gitleaks' loader, which
+  reads `.json` before `.toml`), and hands gitleaks the checked file with `--config`. The
+  file is parsed with Python's `tomllib`, by a small script, `gitleaks_config.py`, beside
+  the action; a repo with no `.gitleaks.toml` is scanned with the default rules and needs no
+  particular Python. A `.gitleaksignore`
   (fingerprints) and `gitleaks:allow` comments work as gitleaks defines them. The README
   shows an example.
 - **The optional input `secret-scan`** (default `true`) on `workflow-audit`, on
@@ -51,8 +54,10 @@ platform carries it, as planned in `platform-gitops` roadmap §4.5 ("Secret scan
   and has a committed secret, or something gitleaks takes for one, fails validation on its
   next pull request, and the failing check names the rule, file and line. Fix it, rotate
   the secret if it was real, allow a fixture in `.gitleaks.toml`, or opt out with
-  `secret-scan: false`. The history of the repo is not scanned: a secret that was deleted
-  from the tree stays in it.
+  `secret-scan: false`. What the scan does not see: the git history (a secret that was
+  deleted from the tree stays in it), any file named `.gitleaks.toml`, archives, and the
+  second of two same-rule findings on one line, which a `.gitleaksignore` entry allows with
+  the first.
 - **Why this is a MINOR and not a MAJOR**, against the rule above that a tightened gate is
   one: the scan takes over the secret scan that product repos ran themselves with Trivy
   and remove in the same move; it adds no permission and renames nothing; and one input
