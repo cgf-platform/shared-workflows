@@ -55,7 +55,7 @@ jobs:
           persist-credentials: false   # the audit never pushes; keep the token out of .git/config
 
       - name: Audit workflows and actions
-        uses: cgf-platform/shared-workflows/.github/actions/workflow-audit@v5.4.0
+        uses: cgf-platform/shared-workflows/.github/actions/workflow-audit@v5.5.0
         with:
           zizmor-config: ${{ inputs.zizmor-config }}
           collect: ${{ inputs.collect }}
