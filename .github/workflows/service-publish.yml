@@ -143,7 +143,7 @@ jobs:
           persist-credentials: false   # publication talks to the registry, never to git
 
       - name: Set up JVM build
-        uses: cgf-platform/shared-workflows/.github/actions/setup-jvm@v5.3.0
+        uses: cgf-platform/shared-workflows/.github/actions/setup-jvm@v5.4.0
         with:
           java-version: ${{ inputs.java-version }}
 
@@ -174,14 +174,14 @@ jobs:
 
       - name: Report tests and coverage
         if: ${{ !cancelled() }}
-        uses: cgf-platform/shared-workflows/.github/actions/jvm-report@v5.3.0
+        uses: cgf-platform/shared-workflows/.github/actions/jvm-report@v5.4.0
         with:
           service-name: ${{ inputs.image-name }}
           retention-days: "7"
 
       - name: Record image facts
         if: ${{ !cancelled() }}
-        uses: cgf-platform/shared-workflows/.github/actions/image-facts@v5.3.0
+        uses: cgf-platform/shared-workflows/.github/actions/image-facts@v5.4.0
         with:
           image-ref: ${{ env.IMAGE }}:${{ env.TAG }}
 
@@ -253,7 +253,7 @@ jobs:
           if-no-files-found: error
 
       - name: Gate on vulnerabilities
-        uses: cgf-platform/shared-workflows/.github/actions/vulnerability-gate@v5.3.0
+        uses: cgf-platform/shared-workflows/.github/actions/vulnerability-gate@v5.4.0
         with:
           sarif-file: ${{ steps.scan.outputs.sarif }}
           severity-cutoff: ${{ inputs.severity-cutoff }}
@@ -430,7 +430,7 @@ jobs:
       # is, and the job still succeeds. Any error, from the registry or from GitHub, fails it.
       - name: Decide whether the main alias moves
         id: main-decision
-        uses: cgf-platform/shared-workflows/.github/actions/main-alias@v5.3.0
+        uses: cgf-platform/shared-workflows/.github/actions/main-alias@v5.4.0
         with:
           image: ${{ env.IMAGE }}
           github-token: ${{ github.token }}
