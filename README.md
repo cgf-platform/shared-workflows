@@ -50,7 +50,7 @@ jobs:
 
 A check that a path lacks belongs in this repo, not copied into the product.
 
-**Call every workflow by its release tag, `@v5.2.0`, never by branch or commit SHA.** For
+**Call every workflow by its release tag, `@v5.3.0`, never by branch or commit SHA.** For
 `service-publish` and `docker-publish` this is a contract, not a style. The keyless
 signature records the workflow ref exactly as the caller wrote it, and `image-release`
 accepts only `@refs/tags/v5.<minor>.<patch>`. An image published by a workflow called at
@@ -78,7 +78,7 @@ jobs:
       contents: read
       packages: read
       actions: read
-    uses: cgf-platform/shared-workflows/.github/workflows/service-validate.yml@v5.2.0
+    uses: cgf-platform/shared-workflows/.github/workflows/service-validate.yml@v5.3.0
     with:
       service-name: order-service
     secrets:
@@ -102,7 +102,7 @@ jobs:
       packages: write
       id-token: write
       actions: write
-    uses: cgf-platform/shared-workflows/.github/workflows/service-publish.yml@v5.2.0
+    uses: cgf-platform/shared-workflows/.github/workflows/service-publish.yml@v5.3.0
     with:
       image-name: order-service
     secrets:
@@ -128,7 +128,7 @@ jobs:
       contents: write
       packages: write
       statuses: read
-    uses: cgf-platform/shared-workflows/.github/workflows/image-release.yml@v5.2.0
+    uses: cgf-platform/shared-workflows/.github/workflows/image-release.yml@v5.3.0
     with:
       image-name: order-service
       version: ${{ inputs.version }}
@@ -154,7 +154,7 @@ jobs:
     permissions:
       contents: read
       packages: read
-    uses: cgf-platform/shared-workflows/.github/workflows/image-promote.yml@v5.2.0
+    uses: cgf-platform/shared-workflows/.github/workflows/image-promote.yml@v5.3.0
     with:
       image-name: order-service
       version: ${{ inputs.version }}
@@ -186,7 +186,7 @@ jobs:
       pull-requests: read
       checks: read
       issues: write
-    uses: cgf-platform/shared-workflows/.github/workflows/main-guard.yml@v5.2.0
+    uses: cgf-platform/shared-workflows/.github/workflows/main-guard.yml@v5.3.0
     with:
       sha: ${{ inputs.sha }}
 ```
@@ -207,7 +207,7 @@ jobs:
     permissions:
       packages: write
       statuses: read
-    uses: cgf-platform/shared-workflows/.github/workflows/registry-cleanup.yml@v5.2.0
+    uses: cgf-platform/shared-workflows/.github/workflows/registry-cleanup.yml@v5.3.0
     with:
       package-name: order-service
 ```
@@ -231,7 +231,7 @@ jobs:
   validate:
     permissions:
       contents: read
-    uses: cgf-platform/shared-workflows/.github/workflows/app-validate.yml@v5.2.0
+    uses: cgf-platform/shared-workflows/.github/workflows/app-validate.yml@v5.3.0
     with:
       verify-command: npm run verify
       node-version: '24'
@@ -257,7 +257,7 @@ jobs:
       packages: write
       id-token: write
       actions: write
-    uses: cgf-platform/shared-workflows/.github/workflows/docker-publish.yml@v5.2.0
+    uses: cgf-platform/shared-workflows/.github/workflows/docker-publish.yml@v5.3.0
     with:
       image-name: web-app
       image-check: scripts/verify-image.sh
@@ -281,7 +281,7 @@ jobs:
       contents: write
       packages: write
       statuses: read
-    uses: cgf-platform/shared-workflows/.github/workflows/image-release.yml@v5.2.0
+    uses: cgf-platform/shared-workflows/.github/workflows/image-release.yml@v5.3.0
     with:
       image-name: web-app
       version: ${{ inputs.version }}
@@ -921,8 +921,8 @@ incident. [`ci.yml`](.github/workflows/ci.yml) runs on every pull request:
 ## Cutting a release
 
 ```bash
-./scripts/release.sh v5.2.0          # rewrite internal refs, commit, tag
-./scripts/release.sh v5.2.0 --check  # verify only
+./scripts/release.sh v5.3.0          # rewrite internal refs, commit, tag
+./scripts/release.sh v5.3.0 --check  # verify only
 ```
 
 The reusable workflows reference their own composite actions and reusable workflows by
