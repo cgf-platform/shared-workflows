@@ -1,8 +1,8 @@
-"""Tests for image-release: a digest that ran healthy in development is released without rebuilding.
+"""Tests for image-release: a published digest is released without rebuilding.
 
 `image-release` is what a product's manual `release.yml` calls to promote the image of a
-commit of `main` to `vX.Y.Z`. It has two jobs. `check` holds no write scope: it finds the
-commit that carries `dev/healthy` (or takes the one asked for), reads the digest of its
+commit of `main` to `vX.Y.Z`. It has two jobs. `check` holds no write scope: it takes the
+commit that the alias `main` names (or the one asked for), reads the digest of its
 `main-<sha>` image, refuses a version that already exists, verifies the signature and the SBOM
 attestation against the exact identity of the platform publish workflow, scans the digest
 again and gates. `release` needs `check`, and alone holds the write scopes: it copies the tag
@@ -147,9 +147,25 @@ class ShapeTest(unittest.TestCase):
         self.assertEqual({CHECK, RELEASE}, set(workflow()["jobs"]))
 
     def test_the_check_job_is_read_only(self) -> None:
+        self.assertEqual({"contents": "read", "packages": "read"}, job(CHECK)["permissions"])
+
+    def test_the_commit_is_the_one_asked_for_or_the_one_main_names_and_no_status_is_read(self) -> None:
+        # platform-gitops ADR-018: a release no longer waits for an environment to report the
+        # commit healthy; staging proves it, before Promote takes it to prod.
+        commit = step(CHECK, "commit")
+
+        self.assertTrue(uses(commit).startswith("cgf-platform/shared-workflows/.github/actions/release-commit@"))
         self.assertEqual(
-            {"contents": "read", "packages": "read", "statuses": "read"}, job(CHECK)["permissions"]
+            {
+                "repository": "${{ github.repository }}",
+                "commit": "${{ inputs.commit }}",
+                "image": "${{ steps.image.outputs.image }}",
+                "github-token": "${{ github.token }}",
+            },
+            commit["with"],
         )
+        self.assertNotIn("dev/healthy", read_text(NAME))
+        self.assertNotIn("statuses", read_text(NAME))
 
     def test_the_release_job_holds_the_write_scopes_and_nothing_else(self) -> None:
         self.assertEqual({"contents": "write", "packages": "write"}, job(RELEASE)["permissions"])

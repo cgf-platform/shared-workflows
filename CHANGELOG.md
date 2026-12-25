@@ -11,6 +11,36 @@ existing green build. **PATCH** — a fix restoring intended behaviour.
 
 ---
 
+## v5.4.0
+
+A release no longer waits for `dev/healthy` (`platform-gitops` ADR-018: staging proves a
+release, before Promote takes it to prod). No cluster posts that status since ADR-019 removed
+the development environment, so `image-release` could release nothing. It cannot fail a
+release that passed before.
+
+**Changed**
+- **`image-release` releases the commit that the alias `main` names** when `commit` is empty:
+  the newest image that was published, signed and attested, which `main` only reaches after
+  that, and never backwards. A `commit` given must be one of the last 100 commits of `main`, as
+  before, but carry no status. `main-<sha>` must still be published, and the signature, the
+  attestation, the rescan and the gate are unchanged. The check job no longer asks
+  `statuses: read`, and the GitHub Release no longer says that the commit ran healthy in
+  development.
+- **The `release-commit` action replaces `find-healthy-commit`**, which is removed with its
+  tests: no workflow uses it any more. It reads what `main` names with `main-alias`'s own
+  code, so that the two never disagree on it.
+
+**Not changed:** `registry-cleanup` still keeps the most recent image whose commit carries
+`dev/healthy`. With no such status, it keeps by its other rules, and the image that `main`
+names keeps its tag, so it is never deleted.
+
+**Migrating**
+
+A caller changes its tag and may drop `statuses: read` from its `release.yml`; a caller that
+keeps it is unaffected.
+
+---
+
 ## v5.3.0
 
 The fourth stage of the golden paths, Promote (`platform-gitops` ADR-018): a released version

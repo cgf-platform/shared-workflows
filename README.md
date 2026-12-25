@@ -111,7 +111,7 @@ jobs:
 ```
 
 `.github/workflows/release.yml`, run by hand from `main` by the person who releases
-(see [Releasing an image that ran healthy](#releasing-an-image-that-ran-healthy)):
+(see [Releasing a published image](#releasing-a-published-image)):
 
 ```yaml
 name: Release
@@ -120,14 +120,13 @@ on:
   workflow_dispatch:
     inputs:
       version: { description: "Version, 1.2.3", required: true }
-      commit: { description: "Commit to release (empty: the newest that ran healthy)", required: false, default: "" }
+      commit: { description: "Commit to release (empty: the one that main names)", required: false, default: "" }
 
 jobs:
   release:
     permissions:
       contents: write
       packages: write
-      statuses: read
     uses: cgf-platform/shared-workflows/.github/workflows/image-release.yml@v5.3.0
     with:
       image-name: order-service
@@ -273,14 +272,13 @@ on:
   workflow_dispatch:
     inputs:
       version: { description: "Version, 1.2.3", required: true }
-      commit: { description: "Commit to release (empty: the newest that ran healthy)", required: false, default: "" }
+      commit: { description: "Commit to release (empty: the one that main names)", required: false, default: "" }
 
 jobs:
   release:
     permissions:
       contents: write
       packages: write
-      statuses: read
     uses: cgf-platform/shared-workflows/.github/workflows/image-release.yml@v5.3.0
     with:
       image-name: web-app
@@ -315,9 +313,8 @@ introduces an actionlint or zizmor finding fails validation. The audit also
 
 `service-publish` for a Spring Boot service and `docker-publish` for a Dockerfile app run
 on every push to `main` and publish the image as `main-<sha>`, without a version. A
-product deploys every merge to a development environment from that digest, and releases
-later by retagging a digest that already ran, never by rebuilding
-([`image-release`](#releasing-an-image-that-ran-healthy)).
+product releases later by retagging a published digest, never by rebuilding
+([`image-release`](#releasing-a-published-image)).
 
 `docker-publish` takes no secrets, and may be given an `image-check` script such as
 `scripts/verify-image.sh`. Both build the image once, scan it, and only then push it as
@@ -521,17 +518,21 @@ publish workflow, check on the package's settings that the calling repository ho
 before the first `dry-run: false`. Without it the delete is refused and the job names the
 setting. GitHub documents deletion with the `GITHUB_TOKEN` as a public preview.
 
-### Releasing an image that ran healthy
+### Releasing a published image
 
-`image-release` promotes an image that already ran healthy in development to `vX.Y.Z`,
-without rebuilding it. It is first used once the cluster reports the commit status
-`dev/healthy` on the commits of `main`; until then there is nothing for it to release.
-The caller is a manual workflow, run from `main` by the person who releases (`release.yml`,
-above; `publish-workflow` names the workflow that published the image).
+`image-release` promotes an image that was published from `main` to `vX.Y.Z`, without
+rebuilding it. The caller is a manual workflow, run from `main` by the person who releases
+(`release.yml`, above; `publish-workflow` names the workflow that published the image).
+It asks no commit status: since `platform-gitops` ADR-018 a release no longer waits for an
+environment to report the commit healthy, as staging proves a release before Promote
+takes it to prod.
 
-The `check` job, which writes nothing, finds the commit (the newest of the last 100
-commits of `main` whose latest `dev/healthy` status is `success`, or the full SHA given,
-which must be one of them and healthy), reads the digest of
+The `check` job, which writes nothing, finds the commit (the
+[`release-commit`](.github/actions/release-commit/) action): the full SHA given, which
+must be one of the last 100 commits of `main`, or by default the commit that the alias
+`main` names, the newest image that was published, signed and attested, read the way
+[`main-alias`](.github/actions/main-alias/) reads it. With no commit given, a `main` that
+names no commit, or one outside those 100, is refused. It then reads the digest of
 `ghcr.io/<owner>/<image-name>:main-<sha>`, and refuses the version if `refs/tags/vX.Y.Z`
 or the registry tag `vX.Y.Z` exists or the version has a GitHub Release: a tag is never
 moved, and the `release` job asks again right before the copy, for a tag created since.
@@ -554,12 +555,11 @@ the GitHub Release `vX.Y.Z` at the chosen commit with the verified SBOM attached
 is built.
 
 Inputs: `image-name` (required, a package name as in `registry-cleanup`), `version`
-(required, `1.2.3`, no leading `v`), `commit` (empty: the newest healthy commit),
+(required, `1.2.3`, no leading `v`), `commit` (empty: the one that `main` names),
 `publish-workflow` (required, `service-publish` or `docker-publish`), `exceptions-file`
 (`.github/vulnerability-exceptions.json`; the path given to the publish workflow).
 Outputs `digest` (the released `sha256:...`, the deployment identity) and `tag`. No
-secrets. Callers grant `contents: write`, `packages: write` and `statuses: read`, and
-nothing more; the workflow's own permissions are empty and `check` takes the read scopes
+secrets. Callers grant `contents: write` and `packages: write`, and nothing more; the workflow's own permissions are empty and `check` takes the read scopes
 only.
 
 Releases of one repository run one at a time. A release that is running is never
@@ -723,10 +723,10 @@ needs the Admin role on the package (see
 **`image-release`** — `image-name`, `version`, `commit` (empty), `publish-workflow`
 (`service-publish` or `docker-publish`), `exceptions-file`
 (`.github/vulnerability-exceptions.json`). Outputs `digest`, `tag`. No secrets, never
-`secrets: inherit`. Callers grant `contents: write`, `packages: write`, `statuses: read`;
-the workflow refuses any run that is not on `main`, a pull request's included. The gate is
+`secrets: inherit`. Callers grant `contents: write` and `packages: write`; the workflow
+refuses any run that is not on `main`, a pull request's included. The gate is
 `high`, with no input to change it (see
-[Releasing an image that ran healthy](#releasing-an-image-that-ran-healthy)).
+[Releasing a published image](#releasing-a-published-image)).
 
 **`workflow-audit`** — `zizmor-config` (empty: the policy that ships beside the
 [`workflow-audit`](.github/actions/workflow-audit/) action, which hash-pins third-party
@@ -861,7 +861,7 @@ moving `v2` alias — a moving tag is `@master` with better manners.
     main-guard/               classifies pushed commits, opens a `main-guard` issue per bad one
     main-alias/               decides whether `main` may move: forward only, never behind
     registry-cleanup/         deletes old main-* package versions, keeps what may deploy
-    find-healthy-commit/      the newest commit of main that carries dev/healthy, or the one asked for
+    release-commit/           the commit of main to release: the one asked for, or the one `main` names
     validate-release-version/ strict semver check + "release must be new", env-only
     verify-signature/         exact-identity check of a digest's cosign signature and SBOM attestation; can write the SBOM
     gitops-promote/           writes one version in a GitOps checkout, commits and pushes it, rebasing on a race
@@ -871,7 +871,7 @@ moving `v2` alias — a moving tag is `@master` with better manners.
     service-publish.yml       every push to main: build once, scan, push main-<sha>, sign, move main
     docker-publish.yml        the same publication for Dockerfile apps
     app-validate.yml          PR build, check and scan of a Dockerfile app's image, no push
-    image-release.yml         manual: tag the digest that ran healthy as vX.Y.Z, verified, no rebuild
+    image-release.yml         manual: tag a published digest of main as vX.Y.Z, verified, no rebuild
     image-promote.yml         manual: write a released vX.Y.Z@digest to an environment of the GitOps repository
     main-guard.yml            every push to main: flag commits without a green, merged PR
     registry-cleanup.yml      scheduled: delete main-* images older than 30 days (dry run first)
