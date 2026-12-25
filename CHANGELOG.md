@@ -11,6 +11,42 @@ existing green build. **PATCH** — a fix restoring intended behaviour.
 
 ---
 
+## v5.5.0
+
+The golden paths publish and release from the repository's default branch, `main` or `master`,
+whatever it is called. Until v5.4.0 they ran from `main` only, and refused a repository whose
+default branch is `master`, as nine of Dineroo's eleven services are. A caller on `main` sees no
+difference.
+
+**Changed**
+- **`service-publish` and `docker-publish` have a third job, `branch`**, which the build job needs.
+  It holds `contents: read` alone, reads the default branch from the API and refuses any other
+  ref, before any code of the caller runs. It replaces the build job's first step, which accepted
+  `refs/heads/main` only. The build job still holds no token: reading the branch takes one, and
+  the job boundary keeps it there.
+- **`image-release` runs from the default branch**, searches the commit among the last 100 of
+  that branch, and verifies the signature against it.
+- **The identity of a signature names the default branch of its repository**, exactly:
+  `--certificate-github-workflow-ref=refs/heads/<branch>`, one branch for one repository, never
+  "`main` or `master`". `verify-signature` and `release-commit` take an optional `branch`
+  (default `main`), which `image-release` passes.
+
+**New**
+- **`default-branch`**, the composite action that reads the default branch, refuses a run that is
+  not on it, and gives back its name. A name that is not a plain branch name is refused before it
+  is used.
+
+**Not changed:** the image tags still say `main` (`main-<sha>`, the alias `main`): they name what
+the default branch published, not the branch.
+
+**Migrating**
+
+A caller changes its tag. A repository whose default branch is `master` triggers its publication
+on pushes to `master` (`branches: [ master ]`). A repository that changes its default branch can
+no longer release the images it published before, since their signature names the old branch.
+
+---
+
 ## v5.4.0
 
 A release no longer waits for `dev/healthy` (`platform-gitops` ADR-018: staging proves a

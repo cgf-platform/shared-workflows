@@ -1,0 +1,45 @@
+name: Default branch
+description: >-
+  Refuses a run that is not on the repository's default branch, and gives back that branch's name.
+  The golden paths publish and release from the default branch, whatever its name, `main` or
+  `master`: the keyless signature names the branch of the push, `image-release` verifies that
+  name, and a run from any other ref would put unmerged code in a published or a released image.
+  The branch is read from the REST API (`default_branch` of the repository), never assumed; an
+  answer that is not a plain branch name is refused before it is used.
+
+inputs:
+  github-token:
+    description: >-
+      The job's GITHUB_TOKEN; reading the repository needs no permission beyond the job's own
+    required: true
+
+outputs:
+  name:
+    description: The name of the repository's default branch, which the run is on
+    value: ${{ steps.branch.outputs.name }}
+
+runs:
+  using: composite
+  steps:
+    # `gh api` with a path alone is a GET: nothing here writes. The name is checked before it
+    # is compared, given back, or put into a URL or a flag by what follows.
+    - name: Refuse to run from anything but the default branch
+      id: branch
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: |
+        set -euo pipefail
+        errors=$(mktemp)
+        trap 'rm -f "$errors"' EXIT
+        default=$(gh api "repos/$GITHUB_REPOSITORY" --jq .default_branch 2> "$errors") || default=""
+        name='^[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*$'
+        if [[ ! "$default" =~ $name || "$default" == "null" ]]; then
+          echo "::error title=No default branch::Cannot read the default branch of $GITHUB_REPOSITORY (GitHub said: ${default:-$(tr '\n' ' ' < "$errors")})."
+          exit 1
+        fi
+        if [ "$GITHUB_REF" != "refs/heads/$default" ]; then
+          echo "::error title=Not the default branch::This runs on the default branch of $GITHUB_REPOSITORY, $default, and on nothing else: not on '$GITHUB_REF'."
+          exit 1
+        fi
+        echo "name=$default" >> "$GITHUB_OUTPUT"

@@ -95,8 +95,9 @@ def args(
     repository: str = REPOSITORY,
     workflow: str = SERVICE_PUBLISH,
     major: int = 5,
+    branch: str = "main",
 ) -> list[str]:
-    return policy.verify_args(image, repository, workflow, major)
+    return policy.verify_args(image, repository, workflow, major, branch)
 
 
 def san_regexp(**overrides: object) -> re.Pattern[str]:
@@ -152,6 +153,20 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual(REPOSITORY, found["--certificate-github-workflow-repository"])
         self.assertEqual("refs/heads/main", found["--certificate-github-workflow-ref"])
         self.assertEqual("push", found["--certificate-github-workflow-trigger"])
+
+    def test_the_ref_is_the_default_branch_given_main_or_master_and_main_unless_told(self) -> None:
+        # The golden paths publish from the repository's default branch, whatever its name: the
+        # identity stays exact, one branch for one repository.
+        self.assertEqual("refs/heads/master", flags_of(args(branch="master"))["--certificate-github-workflow-ref"])
+        self.assertEqual("refs/heads/main", flags_of(args(branch="main"))["--certificate-github-workflow-ref"])
+        unnamed = policy.verify_args(IMAGE, REPOSITORY, SERVICE_PUBLISH, 5)
+        self.assertEqual("refs/heads/main", flags_of(unnamed)["--certificate-github-workflow-ref"])
+
+    def test_policy_rejects_a_branch_that_is_not_a_plain_branch_name(self) -> None:
+        for branch in ("", "-x", "../main", "a/../b", ".hidden", "main\n", "ma in", "*", "main*", "refs/heads/main=x"):
+            with self.subTest(repr(branch)):
+                with self.assertRaisesRegex(ValueError, "branch"):
+                    args(branch=branch)
 
     def test_the_repository_follows_the_image_that_is_verified(self) -> None:
         for repository in ("cgf-dsi/batio-api", "cgf-studio/some.app_2", "cgf-dsi/a-b"):
@@ -278,6 +293,7 @@ class CommandLineTest(unittest.TestCase):
             "REPOSITORY": REPOSITORY,
             "PUBLISH_WORKFLOW": SERVICE_PUBLISH,
             "MAJOR": "5",
+            "BRANCH": "main",
             **env,
         }
         return subprocess.run(
@@ -299,6 +315,7 @@ class CommandLineTest(unittest.TestCase):
             "REPOSITORY": ("cgf-dsi/*", r"repository"),
             "PUBLISH_WORKFLOW": ("service-release", r"workflow"),
             "MAJOR": ("4", r"major"),
+            "BRANCH": ("../main", r"branch"),
         }
         for variable, (value, cause) in cases.items():
             with self.subTest(variable):
@@ -308,6 +325,12 @@ class CommandLineTest(unittest.TestCase):
                 self.assertEqual("", done.stdout)
                 self.assertRegex(done.stderr, cause)
                 self.assertIn(value, done.stderr)
+
+    def test_the_branch_reaches_the_ref_flag(self) -> None:
+        done = self.run_cli(BRANCH="master")
+
+        self.assertEqual(0, done.returncode, done.stderr)
+        self.assertEqual(args(branch="master"), done.stdout.splitlines())
 
     def test_a_major_that_is_not_digits_is_refused(self) -> None:
         for major in ("", "v5", "5.1", " 5", "-5", "five", "５"):
@@ -319,11 +342,11 @@ class CommandLineTest(unittest.TestCase):
                 self.assertRegex(done.stderr, r"major")
 
     def test_an_input_that_is_missing_is_refused(self) -> None:
-        for variable in ("IMAGE", "REPOSITORY", "PUBLISH_WORKFLOW", "MAJOR"):
+        for variable in ("IMAGE", "REPOSITORY", "PUBLISH_WORKFLOW", "MAJOR", "BRANCH"):
             with self.subTest(variable):
                 env = {
                     "PATH": os.environ["PATH"], "IMAGE": IMAGE, "REPOSITORY": REPOSITORY,
-                    "PUBLISH_WORKFLOW": SERVICE_PUBLISH, "MAJOR": "5",
+                    "PUBLISH_WORKFLOW": SERVICE_PUBLISH, "MAJOR": "5", "BRANCH": "main",
                 }
                 del env[variable]
 
@@ -377,6 +400,7 @@ class ActionTest(unittest.TestCase):
                 "REPOSITORY": REPOSITORY,
                 "PUBLISH_WORKFLOW": SERVICE_PUBLISH,
                 "MAJOR": "5",
+                "BRANCH": "main",
                 "SBOM_OUTPUT": "",
                 **env,
             }
@@ -390,11 +414,13 @@ class ActionTest(unittest.TestCase):
     def test_the_inputs_are_the_four_the_policy_takes_and_the_optional_sbom_output(self) -> None:
         inputs = read_repo_yaml(ACTION)["inputs"]
 
-        self.assertEqual({"image", "repository", "publish-workflow", "major", "sbom-output"}, set(inputs))
+        self.assertEqual({"image", "repository", "publish-workflow", "major", "branch", "sbom-output"}, set(inputs))
         for required in ("image", "repository", "publish-workflow"):
             self.assertIs(True, inputs[required]["required"])
             self.assertNotIn("default", inputs[required])
         self.assertEqual("5", str(inputs["major"]["default"]))
+        self.assertIs(False, inputs["branch"]["required"])
+        self.assertEqual("main", inputs["branch"]["default"])
         self.assertIs(False, inputs["sbom-output"]["required"])
         self.assertEqual("", inputs["sbom-output"]["default"])
 
@@ -408,6 +434,7 @@ class ActionTest(unittest.TestCase):
                 "REPOSITORY": "${{ inputs.repository }}",
                 "PUBLISH_WORKFLOW": "${{ inputs.publish-workflow }}",
                 "MAJOR": "${{ inputs.major }}",
+                "BRANCH": "${{ inputs.branch }}",
                 "SBOM_OUTPUT": "${{ inputs.sbom-output }}",
                 "ACTION_PATH": "${{ github.action_path }}",
             },

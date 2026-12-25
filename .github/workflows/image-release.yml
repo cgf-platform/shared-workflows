@@ -2,11 +2,12 @@ name: image-release
 
 # Releases an image that was published from main, without rebuilding it.
 #
-# A product publishes every push to main as main-<commit sha> (service-publish or
-# docker-publish), signed and with its SBOM attested, and then moves the alias `main` to it,
-# only forward. This workflow takes one of those commits (by default the one that `main`
-# names, the newest image that was published; or the one asked for, among the last 100
-# commits of main) and gives its digest the tag vX.Y.Z and a GitHub Release. The digest is
+# A product publishes every push to its default branch, `main` or `master`, as
+# main-<commit sha> (service-publish or docker-publish), signed and with its SBOM attested, and
+# then moves the alias `main` to it, only forward (the tags say `main` whatever the branch is).
+# This workflow takes one of those commits (by default the one that `main` names, the newest
+# image that was published; or the one asked for, among the last 100 commits of the default
+# branch) and gives its digest the tag vX.Y.Z and a GitHub Release. The digest is
 # the image that was published; the tag is a registry-side copy of it, so nothing is built,
 # and nothing that the tag names was not verified, scanned and gated just before. No commit
 # status is asked: a release no longer waits for an environment to report the commit
@@ -30,12 +31,12 @@ name: image-release
 # exceptions; any other API error fails the job. A caller that gives publish another path
 # passes the same path here.
 #
-# A release is refused when the run is not on main, when the version is not X.Y.Z or has a
-# GitHub Release, when the commit is not one of the last 100 commits of main (or, with none
-# asked for, when `main` names none), when main-<sha> is not in the registry (the registry
-# cleanup keeps what `main` names), when the version exists, when the signature or the
-# attestation does not verify, and when the rescan finds a fixable finding at the cutoff that
-# no exception covers.
+# A release is refused when the run is not on the default branch, when the version is not
+# X.Y.Z or has a GitHub Release, when the commit is not one of the last 100 commits of that
+# branch (or, with none asked for, when `main` names none), when main-<sha> is not in the
+# registry (the registry cleanup keeps what `main` names), when the version exists, when the
+# signature or the attestation does not verify, and when the rescan finds a fixable finding
+# at the cutoff that no exception covers.
 #
 # The tag is checked twice: in `check`, and again in `release` right before the copy, so a
 # tag created in between (by hand, or by a run that is not this workflow) is refused and not
@@ -48,7 +49,7 @@ name: image-release
 #     contents: write    # the GitHub Release and its git tag
 #     packages: write    # the registry tag
 # No secrets (never `secrets: inherit`). The calling workflow is a manual one
-# (workflow_dispatch) and runs from main.
+# (workflow_dispatch) and runs from the default branch.
 
 on:
   workflow_call:
@@ -65,7 +66,7 @@ on:
         type: string
       commit:
         description: >-
-          Full SHA of the commit of main to release, one of its last 100 commits, whose
+          Full SHA of the commit to release, one of the last 100 of the default branch, whose
           main-<sha> image is published. Empty (default) takes the commit that the alias
           `main` names, the newest image that was published.
         required: false
@@ -121,15 +122,13 @@ jobs:
       commit: ${{ steps.commit.outputs.commit }}
       sbom-artifact-id: ${{ steps.sbom.outputs.artifact-id }}
     steps:
-      # The commit search and the exceptions file read the repository's main, and a release
-      # is a release of main.
-      - name: Refuse to release from anything but main
-        run: |
-          set -euo pipefail
-          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
-            echo "::error title=Not main::image-release releases a commit of main, from a run on main, not on $GITHUB_REF."
-            exit 1
-          fi
+      # A release is a release of the default branch, `main` or `master`, from a run on it: the
+      # commit search reads that branch, and the signature to verify names it.
+      - name: Refuse to release from anything but the default branch
+        id: branch
+        uses: cgf-platform/shared-workflows/.github/actions/default-branch@v5.4.0
+        with:
+          github-token: ${{ github.token }}
 
       # The same rule as the package name of registry-cleanup, so that what is released is
       # a name that can be a package. The owner is lower-cased: registry names are.
@@ -170,6 +169,7 @@ jobs:
           repository: ${{ github.repository }}
           commit: ${{ inputs.commit }}
           image: ${{ steps.image.outputs.image }}
+          branch: ${{ steps.branch.outputs.name }}
           github-token: ${{ github.token }}
 
       # The digest is read from the registry for the commit that will be released, and from
@@ -234,6 +234,7 @@ jobs:
           image: ${{ steps.image.outputs.image }}@${{ steps.digest.outputs.digest }}
           repository: ${{ github.repository }}
           publish-workflow: ${{ inputs.publish-workflow }}
+          branch: ${{ steps.branch.outputs.name }}
           sbom-output: ${{ runner.temp }}/sbom.spdx.json
 
       # The exceptions of the commit that is released, through the contents API at that commit:

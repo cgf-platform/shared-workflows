@@ -160,12 +160,24 @@ class ShapeTest(unittest.TestCase):
                 "repository": "${{ github.repository }}",
                 "commit": "${{ inputs.commit }}",
                 "image": "${{ steps.image.outputs.image }}",
+                "branch": "${{ steps.branch.outputs.name }}",
                 "github-token": "${{ github.token }}",
             },
             commit["with"],
         )
         self.assertNotIn("dev/healthy", read_text(NAME))
         self.assertNotIn("statuses", read_text(NAME))
+
+    def test_a_release_runs_from_the_default_branch_only_first_and_names_it_for_what_follows(self) -> None:
+        # main or master, whatever the repository's default branch is (default-branch). The
+        # signature names that branch, so the verification is given it, as the commit search is.
+        first = steps(CHECK)[0]
+
+        self.assertEqual("branch", first.get("id"))
+        self.assertTrue(uses(first).startswith("cgf-platform/shared-workflows/.github/actions/default-branch@"))
+        self.assertEqual({"github-token": "${{ github.token }}"}, first["with"])
+        self.assertEqual("${{ steps.branch.outputs.name }}", step(CHECK, "verify")["with"]["branch"])
+        self.assertNotIn("refs/heads/main", read_text(NAME))
 
     def test_the_release_job_holds_the_write_scopes_and_nothing_else(self) -> None:
         self.assertEqual({"contents": "write", "packages": "write"}, job(RELEASE)["permissions"])
@@ -475,27 +487,7 @@ class ScriptTest(unittest.TestCase):
         lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
         return dict(line.split("=", 1) for line in lines)
 
-    # -- the first steps of `check` -------------------------------------------------------------
-
-    def run_main_only(self, ref: str) -> subprocess.CompletedProcess:
-        main_only = [s for s in steps(CHECK) if s.get("name", "").startswith("Refuse to release from")]
-        self.assertEqual(1, len(main_only))
-        return subprocess.run(
-            ["bash", "-e", "-o", "pipefail", "-c", main_only[0]["run"]],
-            env={"PATH": os.environ["PATH"], "GITHUB_REF": ref},
-            capture_output=True, text=True, timeout=60, check=False,
-        )
-
-    def test_a_release_from_main_goes_on(self) -> None:
-        self.assertEqual(0, self.run_main_only("refs/heads/main").returncode)
-
-    def test_a_release_from_any_other_ref_is_refused(self) -> None:
-        for ref in ("refs/heads/feature", "refs/heads/main-2", "refs/pull/1/merge", "refs/tags/v1.0.0", ""):
-            with self.subTest(ref):
-                done = self.run_main_only(ref)
-
-                self.assertEqual(1, done.returncode)
-                self.assertRegex(done.stdout, r"::error title=Not main::")
+    # -- the first steps of `check` (the branch check is default-branch's, tested there) ----------
 
     def test_the_image_is_under_the_lower_case_owner_of_the_caller(self) -> None:
         done, _, tmp = self.run_step(

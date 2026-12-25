@@ -2,7 +2,8 @@ name: Release commit
 description: >-
   Finds the commit of `main` to release: the one given, or by default the one that the alias
   `<image>:main` names, the newest image that was published, signed and attested. Either must be
-  one of the last 100 commits of `main`. Refuses a given commit that is not a full SHA or not among
+  one of the last 100 commits of the default branch, `main` or `master`, which image-release reads
+  and passes. Refuses a given commit that is not a full SHA or not among
   those commits, and, when none is given, a `main` that names no commit or one outside them. Reads
   the GitHub API (the commits of `main`) and, when no commit is given, the registry (the revision
   label of `<image>:main`); no commit status.
@@ -19,6 +20,11 @@ inputs:
   image:
     description: The image without tag or digest, `ghcr.io/<owner>/<name>`, logged in to for reading
     required: true
+  branch:
+    description: >-
+      The repository's default branch, whose last 100 commits are searched: `main` or `master`
+    required: false
+    default: main
   github-token:
     description: >-
       The job's GITHUB_TOKEN, with the permission `contents: read`
@@ -43,10 +49,16 @@ runs:
         REPOSITORY: ${{ inputs.repository }}
         WANTED_COMMIT: ${{ inputs.commit }}
         IMAGE: ${{ inputs.image }}
+        BRANCH: ${{ inputs.branch }}
         ACTION_PATH: ${{ github.action_path }}
       run: |
         set -euo pipefail
         work="$RUNNER_TEMP/release-commit"
         mkdir -p "$work"
-        gh api "repos/$REPOSITORY/commits?sha=main&per_page=100" --jq '.[].sha' > "$work/commits.txt"
+        name='^[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*$'
+        if [[ ! "$BRANCH" =~ $name ]]; then
+          echo "::error title=No commit to release::branch '$BRANCH' is not a plain branch name."
+          exit 1
+        fi
+        gh api "repos/$REPOSITORY/commits?sha=$BRANCH&per_page=100" --jq '.[].sha' > "$work/commits.txt"
         COMMITS_FILE="$work/commits.txt" python3 -I "$ACTION_PATH/release_commit.py"

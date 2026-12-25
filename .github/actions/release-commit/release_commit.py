@@ -5,8 +5,9 @@ A product publishes every push to `main` as `main-<sha>`, signed and with its SB
 only then moves the alias `main` to it, never backwards (main-alias). A release tags one of those
 images `vX.Y.Z` without rebuilding it: the commit the person asked for, or by default the one that
 `main` names, which is the newest image that was published. Either way it is one of the last
-commits of `main`; the release then reads `main-<sha>`, and refuses a commit whose image was
-never published or has been cleaned up.
+commits of the repository's default branch, `main` or `master`, which the publications ran on (the
+alias and the tags are called `main` whatever the branch is); the release then reads `main-<sha>`,
+and refuses a commit whose image was never published or has been cleaned up.
 
 No commit status is read. Since platform-gitops ADR-018 a release no longer waits for an
 environment to report the commit healthy: staging proves a release, before Promote takes it to
@@ -18,7 +19,8 @@ when no commit is asked for, writes the commit to `$GITHUB_OUTPUT`, and refuses 
 annotation.
 
 Inputs (environment):
-  COMMITS_FILE    the SHAs of the last commits of main, newest first, one per line
+  COMMITS_FILE    the SHAs of the last commits of the default branch, newest first, one per line
+  BRANCH          that branch's name, for the messages; `main` when absent
   IMAGE           the image without tag or digest, ghcr.io/<owner>/<name>, logged in to for reading
   WANTED_COMMIT   the full SHA to release; empty takes the commit that `<IMAGE>:main` names
   GITHUB_OUTPUT   file receiving the `commit` output
@@ -42,10 +44,12 @@ REQUIRED = ("COMMITS_FILE", "IMAGE", "GITHUB_OUTPUT")
 Run = Callable[..., subprocess.CompletedProcess]
 
 
-def find(commits: Sequence[str], wanted: str, main_commit: str, image: str = "the image") -> str:
+def find(
+    commits: Sequence[str], wanted: str, main_commit: str, image: str = "the image", branch: str = "main"
+) -> str:
     """The commit to release: `wanted` if given, else `main_commit`, the one that `<image>:main` names.
 
-    `commits` are the last commits of main, newest first. Raises ValueError when `wanted` is not
+    `commits` are the last commits of `branch`, the default branch, newest first. Raises ValueError when `wanted` is not
     a full 40-digit SHA, and LookupError, in a message that names the commit, when the commit is
     not among `commits`, or when no commit is asked for and `main` names none.
     """
@@ -57,8 +61,8 @@ def find(commits: Sequence[str], wanted: str, main_commit: str, image: str = "th
             )
         if wanted not in commits:
             raise LookupError(
-                f"commit {wanted} is not among the last {len(commits)} commits of main: release a commit "
-                f"of main, whose image main-<sha> is published"
+                f"commit {wanted} is not among the last {len(commits)} commits of {branch}: release a "
+                f"commit of {branch}, whose image main-<sha> is published"
             )
         return wanted
     if not main_commit:
@@ -69,7 +73,7 @@ def find(commits: Sequence[str], wanted: str, main_commit: str, image: str = "th
     if not FULL_SHA.fullmatch(main_commit) or main_commit not in commits:
         raise LookupError(
             f"{image}:main names {main_commit}, which is not one of the last {len(commits)} commits of "
-            f"main: give the commit to release."
+            f"{branch}: give the commit to release."
         )
     return main_commit
 
@@ -102,7 +106,7 @@ def main(environ: Mapping[str, str] = os.environ, run: Run = subprocess.run) -> 
     try:
         commits = read_commits(Path(environ["COMMITS_FILE"]))
         main_commit = "" if wanted else alias.read_main_revision(image, run)
-        commit = find(commits, wanted, main_commit, image)
+        commit = find(commits, wanted, main_commit, image, environ.get("BRANCH") or "main")
     except (InputError, alias.AliasError, LookupError, ValueError) as error:
         return fail(str(error))
     with open(environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
