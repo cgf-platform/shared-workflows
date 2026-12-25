@@ -147,7 +147,7 @@ jobs:
 
       - name: Validate the version
         id: version
-        uses: cgf-platform/shared-workflows/.github/actions/validate-release-version@v5.1.0
+        uses: cgf-platform/shared-workflows/.github/actions/validate-release-version@v5.2.0
         with:
           version: ${{ inputs.version }}
           github-token: ${{ github.token }}
@@ -161,7 +161,7 @@ jobs:
 
       - name: Find the commit that ran healthy
         id: commit
-        uses: cgf-platform/shared-workflows/.github/actions/find-healthy-commit@v5.1.0
+        uses: cgf-platform/shared-workflows/.github/actions/find-healthy-commit@v5.2.0
         with:
           repository: ${{ github.repository }}
           commit: ${{ inputs.commit }}
@@ -224,7 +224,7 @@ jobs:
       # that verified.
       - name: Verify the signature and the SBOM attestation
         id: verify
-        uses: cgf-platform/shared-workflows/.github/actions/verify-signature@v5.1.0
+        uses: cgf-platform/shared-workflows/.github/actions/verify-signature@v5.2.0
         with:
           image: ${{ steps.image.outputs.image }}@${{ steps.digest.outputs.digest }}
           repository: ${{ github.repository }}
@@ -283,7 +283,7 @@ jobs:
 
       - name: Gate on vulnerabilities
         id: gate
-        uses: cgf-platform/shared-workflows/.github/actions/vulnerability-gate@v5.1.0
+        uses: cgf-platform/shared-workflows/.github/actions/vulnerability-gate@v5.2.0
         with:
           sarif-file: ${{ steps.scan.outputs.sarif }}
           severity-cutoff: ${{ env.SEVERITY_CUTOFF }}
