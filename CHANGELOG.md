@@ -11,6 +11,19 @@ existing green build. **PATCH** — a fix restoring intended behaviour.
 
 ---
 
+## v5.2.0
+
+**Changed**
+- **`service-publish` builds with Paketo `builder-noble-java-tiny` 0.0.246** (was 0.0.245),
+  still pinned by digest, as the default of the input `builder` (#24). A caller that passes
+  `builder` itself is unaffected.
+
+**Migrating**
+
+A caller changes only its tag. No input, secret or permission changes.
+
+---
+
 ## v5.1.0
 
 The workflow audit scans the checked-out tree for committed secrets. A product repo that
