@@ -60,7 +60,7 @@ on:
         required: false
         type: string
         # renovate: datasource=docker depName=paketobuildpacks/builder-noble-java-tiny
-        default: paketobuildpacks/builder-noble-java-tiny:0.0.246@sha256:db750b466bfe53bdf93c5288310c1aeff6cf67c10ee596171dc6db4acf917977
+        default: paketobuildpacks/builder-noble-java-tiny:0.0.248@sha256:9b58424fd8da6280bd647797a7cfc7c7640b317b3268038fec4d2a15fcf6d753
       severity-cutoff:
         description: >-
           Grype threshold that blocks the push. Paired with only-fixed, so a finding

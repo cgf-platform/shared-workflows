@@ -11,6 +11,31 @@ existing green build. **PATCH** — a fix restoring intended behaviour.
 
 ---
 
+## v5.5.1
+
+The first publication of a JVM service on v5.5.0 (mock-server, 2026-12-25) failed at the
+vulnerability gate on two findings in glibc, which the run image of Paketo's builder 0.0.246
+carries. Builder 0.0.248 names a run image that fixes them.
+
+**Changed**
+- **`service-publish` builds with Paketo `builder-noble-java-tiny` 0.0.248** (was 0.0.246),
+  still pinned by digest, as the default of the input `builder`. Its run image,
+  `ubuntu-noble-run-tiny` 0.0.181, fixes `CVE-2026-146837` and `CVE-2026-146838` (`libc6`
+  2.39-0ubuntu8.13). It is the newest builder past the fleet's three-day `minimumReleaseAge`
+  on 2026-12-27. A caller that passes `builder` itself is unaffected.
+
+**Not fixed by any builder yet:** two findings in Paketo buildpack helpers that every builder
+up to 0.0.250 carries, `GO-2026-7038-stdlib` (`ca-certificates` 3.14.8, Go 1.27.4) and
+`GO-2026-7051-golang.org/x/net` (`jvm-vendors` 1.3.0, x/net 0.63.0). Until a builder fixes
+them, a JVM service accepts them for a limited time in its
+`.github/vulnerability-exceptions.json` (README, "Accepting a finding for a limited time").
+
+**Migrating**
+
+A caller changes only its tag. No input, secret or permission changes.
+
+---
+
 ## v5.5.0
 
 The golden paths publish and release from the repository's default branch, `main` or `master`,
