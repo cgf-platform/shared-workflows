@@ -303,6 +303,15 @@ class OrderTest(unittest.TestCase):
         self.assertLess(digest, position(CHECK, "tag-free"))
         self.assertLess(position(CHECK, "tag-free"), position(CHECK, "verify"))
 
+    def test_the_version_is_new_and_above_every_published_release(self) -> None:
+        version = step(CHECK, "version")
+
+        self.assertTrue(uses(version).startswith("cgf-platform/shared-workflows/.github/actions/validate-release-version@"))
+        self.assertEqual(
+            {"version": "${{ inputs.version }}", "github-token": "${{ github.token }}", "order": "ascending"},
+            version["with"],
+        )
+
     def test_the_version_and_the_image_are_checked_before_the_registry_is_touched(self) -> None:
         login = next(i for i, s in enumerate(steps(CHECK)) if uses(s).startswith("docker/login-action@"))
 

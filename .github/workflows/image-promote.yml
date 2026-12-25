@@ -6,7 +6,8 @@ name: image-promote
 # ran it, and Argo CD deploys what the folder says. It builds nothing and tags nothing.
 #
 # Two jobs. `check` holds read scopes only. It checks the names, takes the version as 1.2.3 or as
-# the tag v1.2.3, refuses a version that is not a published GitHub Release of the calling
+# the tag v1.2.3 (left blank, the release tag the run started from, as compose's Promote did),
+# refuses a version that is not a published GitHub Release of the calling
 # repository (a candidate main-<sha> never is one), and reads the digest that the release tag names
 # in the registry. `promote` needs `check`, holds no scope of the GITHUB_TOKEN, and alone uses the
 # private key of the tenant's Promote App: it mints a token for the GitOps repository only, with
@@ -36,9 +37,12 @@ on:
         required: true
         type: string
       version:
-        description: The released version to promote, 1.2.3 or the tag v1.2.3
-        required: true
+        description: >-
+          The released version to promote, 1.2.3 or the tag v1.2.3. Blank: the release tag the
+          run started from, picked in "Use workflow from"; a run from a branch is then refused.
+        required: false
         type: string
+        default: ""
       environment:
         description: >-
           The environment, whose folder apps/<image-name>/envs/<environment> must exist in the
@@ -80,7 +84,7 @@ permissions: {}
 jobs:
   # Nothing here writes. Everything `promote` relies on is read here, and the job fails closed.
   check:
-    name: Check ${{ inputs.image-name }} ${{ inputs.version }} for ${{ inputs.environment }}
+    name: Check ${{ inputs.image-name }} ${{ inputs.version || github.ref_name }} for ${{ inputs.environment }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -122,7 +126,8 @@ jobs:
             echo "gitops-name=${GITOPS_REPOSITORY#*/}"
           } >> "$GITHUB_OUTPUT"
 
-      # Strict MAJOR.MINOR.PATCH, with or without the v: a candidate main-<sha> stops here.
+      # Strict MAJOR.MINOR.PATCH, with or without the v: a candidate main-<sha> stops here. A
+      # blank version takes the release tag the run started from; a run from a branch stops here.
       - name: Validate the version
         id: version
         uses: cgf-platform/shared-workflows/.github/actions/validate-release-version@v5.5.1
@@ -130,6 +135,7 @@ jobs:
           version: ${{ inputs.version }}
           prefix: allow
           existing-release: ignore
+          fallback-ref: ${{ github.ref }}
 
       # Only a published GitHub Release of the calling repository is promoted. The commit is the
       # one its tag names, not the release's target, which may be a branch name.
