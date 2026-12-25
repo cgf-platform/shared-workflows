@@ -155,8 +155,19 @@ class CommandTest(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.tmp = Path(directory.name)
-        # No global or system configuration (signing, hooks, identity) reaches these repositories.
-        patcher = mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
+        # No global or system configuration (signing, hooks, identity) reaches these repositories,
+        # and git may not guess an identity from the machine: on a runner it cannot, so every
+        # command that writes a commit (the commit, and the rebase) must be given the author's.
+        patcher = mock.patch.dict(
+            os.environ,
+            {
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": "user.useConfigOnly",
+                "GIT_CONFIG_VALUE_0": "true",
+            },
+        )
         patcher.start()
         self.addCleanup(patcher.stop)
         self.origin = self.tmp / "origin.git"
@@ -273,6 +284,8 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(NEW, self.origin_file())
         self.assertIn("v3.2.0", self.origin_file(OTHER_FILE))
         self.assertEqual(1, len(self.waits))
+        author = git("--git-dir", str(self.origin), "log", "-1", "--format=%an|%cn", "main").stdout.strip()
+        self.assertEqual(f"{BOT}|{BOT}", author)
 
     def test_a_rebase_that_conflicts_stops_and_pushes_nothing(self) -> None:
         other = version_yml("order-service", f"{IMAGE}:v4.5.1@{OLD_DIGEST}")
@@ -286,6 +299,22 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(["deploy(prod): order-service v4.5.1", "seed"], self.origin_commits())
         self.assertFalse((self.work / ".git/rebase-merge").exists())
         self.assertFalse((self.work / ".git/rebase-apply").exists())
+
+    def test_a_rebase_that_fails_for_another_reason_says_so_and_is_not_called_a_conflict(self) -> None:
+        self.commit_from_elsewhere({OTHER_FILE: version_yml("user-service", "ghcr.io/cgf-studio/user-service:v3.2.0")}, "deploy(prod): user-service v3.2.0")
+
+        def run_with_a_broken_rebase(args, **kwargs):
+            if "rebase" in args and "--abort" not in args:
+                return subprocess.CompletedProcess(args, 128, "", "fatal: the disk is full\n")
+            return subprocess.run(args, **kwargs)
+
+        code, out = self.run_main(run=run_with_a_broken_rebase)
+
+        self.assertEqual(1, code)
+        self.assertIn("::error title=Rebase failed::", out)
+        self.assertIn("fatal: the disk is full", out)
+        self.assertNotIn("Promote conflict", out)
+        self.assertNotIn("deploy(prod): order-service v4.6.0", self.origin_commits())
 
     def test_a_version_that_another_promote_already_wrote_ends_with_nothing_to_write(self) -> None:
         self.commit_from_elsewhere({VERSION_FILE: NEW}, "deploy(prod): order-service v4.6.0, by another run")

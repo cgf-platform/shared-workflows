@@ -138,10 +138,16 @@ def checked(environ: Mapping[str, str]) -> dict[str, str]:
 
 
 class Checkout:
-    """The git commands run in the checkout, each bounded in time."""
+    """The git commands run in the checkout, each bounded in time.
 
-    def __init__(self, directory: str, run: Run) -> None:
+    A runner gives git no identity, and git cannot guess one there: every command that writes a
+    commit, the commit and the rebase alike, runs as the author.
+    """
+
+    def __init__(self, directory: str, author: str, run: Run) -> None:
         self.directory = directory
+        identity = INPUTS["AUTHOR"].fullmatch(author)
+        self.as_author = ("-c", f"user.name={identity['name']}", "-c", f"user.email={identity['email']}")
         self.run = run
 
     def git(self, *args: str, timeout: int = LOCAL_TIMEOUT, stdin: str | None = None) -> subprocess.CompletedProcess:
@@ -173,12 +179,19 @@ def push(checkout: Checkout, branch: str, path: str, sleep: Sleep) -> str:
         print(f"Another commit reached {branch} first (attempt {attempt} of {ATTEMPTS}): rebasing on it.")
         sleep(backoff(attempt))
         checkout.must("fetch", "--quiet", "origin", branch, timeout=NETWORK_TIMEOUT)
-        if checkout.git("rebase", "--quiet", f"origin/{branch}").returncode != 0:
+        rebased = checkout.git(*checkout.as_author, "rebase", "--quiet", f"origin/{branch}")
+        if rebased.returncode != 0:
+            conflicted = checkout.git("diff", "--name-only", "--diff-filter=U").stdout.strip()
             checkout.git("rebase", "--abort")
+            if conflicted:
+                raise PromoteError(
+                    "Promote conflict",
+                    f"another commit changed {path} while this Promote ran, and nothing was pushed: "
+                    "look at that commit, then run Promote again if this version must still go.",
+                )
             raise PromoteError(
-                "Promote conflict",
-                f"another commit changed {path} while this Promote ran, and nothing was pushed: "
-                "look at that commit, then run Promote again if this version must still go.",
+                "Rebase failed",
+                f"the rebase on {branch} failed, and nothing was pushed: {one_line(rebased.stderr)}",
             )
         if checkout.must("rev-parse", "HEAD") == checkout.must("rev-parse", f"origin/{branch}"):
             return ""
@@ -205,15 +218,11 @@ def promote(env: Mapping[str, str], run: Run, sleep: Sleep) -> str:
     if after == before:
         print(f"::notice title=Already there::{env['ENVIRONMENT']} already runs {reference}: nothing was written.")
         return ""
-    checkout = Checkout(env["GITOPS_DIR"], run)
+    checkout = Checkout(env["GITOPS_DIR"], env["AUTHOR"], run)
     branch = checkout.must("symbolic-ref", "--short", "HEAD")
-    author = INPUTS["AUTHOR"].fullmatch(env["AUTHOR"])
     file.write_text(after, encoding="utf-8")
     checkout.must("add", "--", path)
-    checkout.must(
-        "-c", f"user.name={author['name']}", "-c", f"user.email={author['email']}",
-        "commit", "--quiet", "--no-verify", "--file=-", stdin=message(env),
-    )
+    checkout.must(*checkout.as_author, "commit", "--quiet", "--no-verify", "--file=-", stdin=message(env))
     commit = push(checkout, branch, path, sleep)
     if not commit:
         print(f"::notice title=Already there::another Promote wrote {reference} first: nothing was written.")
