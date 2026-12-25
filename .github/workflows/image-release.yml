@@ -1,14 +1,17 @@
 name: image-release
 
-# Releases an image that already ran healthy in development, without rebuilding it.
+# Releases an image that was published from main, without rebuilding it.
 #
 # A product publishes every push to main as main-<commit sha> (service-publish or
-# docker-publish), signed and with its SBOM attested, and the cluster reports the commit
-# status dev/healthy on the commit once that image runs healthy. This workflow takes such a
-# commit (by default the newest one that carries dev/healthy as success, among the last 100
+# docker-publish), signed and with its SBOM attested, and then moves the alias `main` to it,
+# only forward. This workflow takes one of those commits (by default the one that `main`
+# names, the newest image that was published; or the one asked for, among the last 100
 # commits of main) and gives its digest the tag vX.Y.Z and a GitHub Release. The digest is
-# the image that ran; the tag is a registry-side copy of it, so nothing is built, and
-# nothing that the tag names was not verified, scanned and gated just before.
+# the image that was published; the tag is a registry-side copy of it, so nothing is built,
+# and nothing that the tag names was not verified, scanned and gated just before. No commit
+# status is asked: a release no longer waits for an environment to report the commit
+# healthy, since staging proves a release before Promote takes it to prod (platform-gitops
+# ADR-018).
 #
 # Two jobs. `check` holds no write scope. It finds the commit, reads the digest of its
 # main-<sha> image, refuses a version that already exists (the git tag or the registry tag:
@@ -28,10 +31,11 @@ name: image-release
 # passes the same path here.
 #
 # A release is refused when the run is not on main, when the version is not X.Y.Z or has a
-# GitHub Release, when the commit is not healthy, when main-<sha> is not in the registry (the
-# registry cleanup keeps the image of the most recent healthy commit), when the version
-# exists, when the signature or the attestation does not verify, and when the rescan finds a
-# fixable finding at the cutoff that no exception covers.
+# GitHub Release, when the commit is not one of the last 100 commits of main (or, with none
+# asked for, when `main` names none), when main-<sha> is not in the registry (the registry
+# cleanup keeps what `main` names), when the version exists, when the signature or the
+# attestation does not verify, and when the rescan finds a fixable finding at the cutoff that
+# no exception covers.
 #
 # The tag is checked twice: in `check`, and again in `release` right before the copy, so a
 # tag created in between (by hand, or by a run that is not this workflow) is refused and not
@@ -43,7 +47,6 @@ name: image-release
 #   permissions:
 #     contents: write    # the GitHub Release and its git tag
 #     packages: write    # the registry tag
-#     statuses: read     # dev/healthy
 # No secrets (never `secrets: inherit`). The calling workflow is a manual one
 # (workflow_dispatch) and runs from main.
 
@@ -62,9 +65,9 @@ on:
         type: string
       commit:
         description: >-
-          Full SHA of the commit of main to release. It must carry the commit status
-          dev/healthy as success. Empty (default) takes the newest such commit among the
-          last 100 commits of main.
+          Full SHA of the commit of main to release, one of its last 100 commits, whose
+          main-<sha> image is published. Empty (default) takes the commit that the alias
+          `main` names, the newest image that was published.
         required: false
         type: string
         default: ""
@@ -109,7 +112,6 @@ jobs:
     permissions:
       contents: read
       packages: read    # read the image, its signature and its attestation
-      statuses: read    # find the commit that carries dev/healthy
     env:
       SEVERITY_CUTOFF: high
     outputs:
@@ -119,8 +121,8 @@ jobs:
       commit: ${{ steps.commit.outputs.commit }}
       sbom-artifact-id: ${{ steps.sbom.outputs.artifact-id }}
     steps:
-      # The dev/healthy search and the exceptions file read the repository's main, and a
-      # release is a release of main.
+      # The commit search and the exceptions file read the repository's main, and a release
+      # is a release of main.
       - name: Refuse to release from anything but main
         run: |
           set -euo pipefail
@@ -159,12 +161,15 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Find the commit that ran healthy
+      # The commit asked for, or the one that `main` names, read after the login: `main` is
+      # read from the registry.
+      - name: Find the commit to release
         id: commit
-        uses: cgf-platform/shared-workflows/.github/actions/find-healthy-commit@v5.3.0
+        uses: cgf-platform/shared-workflows/.github/actions/release-commit@v5.3.0
         with:
           repository: ${{ github.repository }}
           commit: ${{ inputs.commit }}
+          image: ${{ steps.image.outputs.image }}
           github-token: ${{ github.token }}
 
       # The digest is read from the registry for the commit that will be released, and from
@@ -402,7 +407,7 @@ jobs:
           sbom="$RUNNER_TEMP/${IMAGE##*/}-$TAG.spdx.json"
           cp "$RUNNER_TEMP/sbom/sbom.spdx.json" "$sbom"
           notes=$(cat <<EOF
-          Image \`$IMAGE@$DIGEST\`, released from commit $COMMIT, which ran healthy in development (\`dev/healthy\`). The tag is a registry-side copy of that digest: nothing was rebuilt. Its signature and SBOM attestation were verified and the digest was scanned again before this release.
+          Image \`$IMAGE@$DIGEST\`, released from commit $COMMIT, as published from main (\`main-$COMMIT\`). The tag is a registry-side copy of that digest: nothing was rebuilt. Its signature and SBOM attestation were verified and the digest was scanned again before this release.
           EOF
           )
           gh release create "$TAG" "$sbom#SBOM (SPDX JSON)" \

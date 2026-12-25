@@ -1,0 +1,52 @@
+name: Release commit
+description: >-
+  Finds the commit of `main` to release: the one given, or by default the one that the alias
+  `<image>:main` names, the newest image that was published, signed and attested. Either must be
+  one of the last 100 commits of `main`. Refuses a given commit that is not a full SHA or not among
+  those commits, and, when none is given, a `main` that names no commit or one outside them. Reads
+  the GitHub API (the commits of `main`) and, when no commit is given, the registry (the revision
+  label of `<image>:main`); no commit status.
+
+inputs:
+  repository:
+    description: The repository whose commits are released, `<owner>/<name>`
+    required: true
+  commit:
+    description: >-
+      Full SHA of the commit to release. Empty (default) takes the commit that `<image>:main` names.
+    required: false
+    default: ""
+  image:
+    description: The image without tag or digest, `ghcr.io/<owner>/<name>`, logged in to for reading
+    required: true
+  github-token:
+    description: >-
+      The job's GITHUB_TOKEN, with the permission `contents: read`
+    required: true
+
+outputs:
+  commit:
+    description: Full SHA of the commit to release
+    value: ${{ steps.find.outputs.commit }}
+
+runs:
+  using: composite
+  steps:
+    # `gh api` with a path alone is a GET, and `docker buildx imagetools inspect` reads: nothing
+    # here writes. The commit asked for is only compared with the listed commits, never used to
+    # build a URL; release_commit.py refuses one that is not among them.
+    - name: Find the commit to release
+      id: find
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        REPOSITORY: ${{ inputs.repository }}
+        WANTED_COMMIT: ${{ inputs.commit }}
+        IMAGE: ${{ inputs.image }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        work="$RUNNER_TEMP/release-commit"
+        mkdir -p "$work"
+        gh api "repos/$REPOSITORY/commits?sha=main&per_page=100" --jq '.[].sha' > "$work/commits.txt"
+        COMMITS_FILE="$work/commits.txt" python3 -I "$ACTION_PATH/release_commit.py"
