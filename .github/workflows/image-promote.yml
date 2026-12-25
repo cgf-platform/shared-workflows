@@ -125,7 +125,7 @@ jobs:
       # Strict MAJOR.MINOR.PATCH, with or without the v: a candidate main-<sha> stops here.
       - name: Validate the version
         id: version
-        uses: cgf-platform/shared-workflows/.github/actions/validate-release-version@v5.2.0
+        uses: cgf-platform/shared-workflows/.github/actions/validate-release-version@v5.3.0
         with:
           version: ${{ inputs.version }}
           prefix: allow
@@ -245,7 +245,7 @@ jobs:
 
       - name: Write, commit and push the version
         id: write
-        uses: cgf-platform/shared-workflows/.github/actions/gitops-promote@v5.2.0
+        uses: cgf-platform/shared-workflows/.github/actions/gitops-promote@v5.3.0
         with:
           directory: ${{ github.workspace }}/gitops
           image-name: ${{ inputs.image-name }}
