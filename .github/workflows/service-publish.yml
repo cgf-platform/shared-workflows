@@ -109,11 +109,29 @@ concurrency:
 permissions: {}
 
 jobs:
+  # Only pushes to the repository's default branch, `main` or `master` whatever its name, are
+  # published: the signature names that branch, and a call from any other ref would publish
+  # unmerged code. The tags say `main` either way: they name what the default branch published.
+  # A job of its own, before any code of the caller runs: reading the default branch takes the
+  # token, and the build job, which runs the caller's code, never holds one.
+  branch:
+    name: Check the branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Refuse to publish from anything but the default branch
+        uses: cgf-platform/shared-workflows/.github/actions/default-branch@v5.4.0
+        with:
+          github-token: ${{ github.token }}
+
   # No registry login and no write scope. The read-only GPR_* pair resolves private
   # dependencies, and only this job receives it. What it hands to `push` is the image,
   # as a run artifact, and the ID of the image that was scanned.
   build:
     name: Build, test and scan
+    needs: branch
     runs-on: ubuntu-latest
     timeout-minutes: ${{ inputs.timeout-minutes }}
     permissions:
@@ -127,16 +145,6 @@ jobs:
       artifact-id: ${{ steps.handover.outputs.artifact-id }}
       sbom-artifact-id: ${{ steps.sbom.outputs.artifact-id }}
     steps:
-      # The tags say `main`, and the image updater deploys what `main` names: a call
-      # from any other ref would put unmerged code there.
-      - name: Refuse to publish from anything but main
-        run: |
-          set -euo pipefail
-          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
-            echo "::error title=Not main::service-publish publishes pushes to main only, not $GITHUB_REF."
-            exit 1
-          fi
-
       - name: Check out ${{ inputs.image-name }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

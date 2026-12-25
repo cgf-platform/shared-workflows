@@ -78,6 +78,12 @@ class FindTest(unittest.TestCase):
         with self.assertRaisesRegex(LookupError, f"{sha(9)} is not among the last 3 commits of main"):
             release_commit.find(COMMITS, sha(9), sha(1))
 
+    def test_the_commits_are_those_of_the_default_branch_and_the_refusal_names_it(self) -> None:
+        with self.assertRaisesRegex(LookupError, f"{sha(9)} is not among the last 3 commits of master"):
+            release_commit.find(COMMITS, sha(9), sha(1), IMAGE, "master")
+        with self.assertRaisesRegex(LookupError, "not one of the last 3 commits of master"):
+            release_commit.find(COMMITS, "", sha(9), IMAGE, "master")
+
     def test_a_main_that_names_no_commit_is_refused(self) -> None:
         with self.assertRaisesRegex(LookupError, f"{IMAGE}:main names no commit"):
             release_commit.find(COMMITS, "", "", IMAGE)
@@ -205,13 +211,15 @@ class ActionTest(unittest.TestCase):
         assert len(found) == 1, f"expected one step with id find, found {len(found)}"
         return found[0]
 
-    def run_find(self, commit: str = "", gh_fails: bool = False) -> tuple[subprocess.CompletedProcess, list[str], list[str]]:
+    def run_find(
+        self, commit: str = "", gh_fails: bool = False, branch: str = "main"
+    ) -> tuple[subprocess.CompletedProcess, list[str], list[str]]:
         bin_dir = self.directory / "bin"
         bin_dir.mkdir(exist_ok=True)
         listed = "\n".join(COMMITS)
         answer = "echo 'HTTP 502' >&2; exit 1" if gh_fails else f'printf "%s\\n" "{listed}"'
         for command, body in (
-            ("gh", f'case "$2" in\n  "repos/{REPOSITORY}/commits?sha=main&per_page=100") {answer} ;;\n  *) exit 99 ;;\nesac'),
+            ("gh", f'case "$2" in\n  "repos/{REPOSITORY}/commits?sha={branch}&per_page=100") {answer} ;;\n  *) exit 99 ;;\nesac'),
             ("docker", "cat <<'EOF'\n" + json.dumps(image_config(sha(2))) + "\nEOF"),
         ):
             fake = bin_dir / command
@@ -225,6 +233,7 @@ class ActionTest(unittest.TestCase):
             "REPOSITORY": REPOSITORY,
             "WANTED_COMMIT": commit,
             "IMAGE": IMAGE,
+            "BRANCH": branch,
             "ACTION_PATH": str(ACTION_DIR),
         }
         done = subprocess.run(
@@ -241,12 +250,14 @@ class ActionTest(unittest.TestCase):
     def test_the_action_takes_a_repository_a_commit_an_image_and_a_token_and_gives_back_the_commit(self) -> None:
         action = read_repo_yaml(ACTION)
 
-        self.assertEqual({"repository", "commit", "image", "github-token"}, set(action["inputs"]))
+        self.assertEqual({"repository", "commit", "image", "branch", "github-token"}, set(action["inputs"]))
         for name in ("repository", "image", "github-token"):
             with self.subTest(name):
                 self.assertIs(True, action["inputs"][name]["required"])
         self.assertIs(False, action["inputs"]["commit"]["required"])
         self.assertEqual("", action["inputs"]["commit"]["default"])
+        self.assertIs(False, action["inputs"]["branch"]["required"])
+        self.assertEqual("main", action["inputs"]["branch"]["default"])
         self.assertEqual({"commit": "${{ steps.find.outputs.commit }}"}, {k: v["value"] for k, v in action["outputs"].items()})
         self.assertEqual("composite", action["runs"]["using"])
 
@@ -260,6 +271,7 @@ class ActionTest(unittest.TestCase):
                 "REPOSITORY": "${{ inputs.repository }}",
                 "WANTED_COMMIT": "${{ inputs.commit }}",
                 "IMAGE": "${{ inputs.image }}",
+                "BRANCH": "${{ inputs.branch }}",
                 "ACTION_PATH": "${{ github.action_path }}",
             },
             step["env"],
@@ -275,6 +287,24 @@ class ActionTest(unittest.TestCase):
         self.assertEqual(1, len(docker))
         self.assertEqual(f"commit={sha(2)}\n", self.output.read_text(encoding="utf-8"))
         self.assertNotIn("status", self.find_step()["run"])
+
+    def test_the_commits_are_those_of_the_branch_given_master_as_well_as_main(self) -> None:
+        done, gh, _ = self.run_find(branch="master")
+
+        self.assertEqual(0, done.returncode, done.stdout + done.stderr)
+        self.assertEqual([f"api repos/{REPOSITORY}/commits?sha=master&per_page=100 --jq .[].sha"], gh)
+        self.assertEqual(f"commit={sha(2)}\n", self.output.read_text(encoding="utf-8"))
+
+    def test_a_branch_that_is_not_a_plain_name_never_reaches_a_url(self) -> None:
+        for branch in ("", "main&per_page=1", "../main", "-x", "ma in"):
+            with self.subTest(branch):
+                done, gh, docker = self.run_find(branch=branch)
+
+                self.assertNotEqual(0, done.returncode)
+                self.assertIn("::error title=No commit to release::", done.stdout)
+                self.assertEqual([], gh)
+                self.assertEqual([], docker)
+                self.assertFalse(self.output.exists())
 
     def test_a_failed_listing_fails_the_step_and_writes_nothing(self) -> None:
         done, _, docker = self.run_find(gh_fails=True)

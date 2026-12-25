@@ -23,7 +23,7 @@ calls its path as it is.
 | Stage | Trigger | JVM service (Gradle, Spring Boot) | Container app (`Dockerfile`) |
 | --- | --- | --- | --- |
 | Validate | pull request; weekly, for an app | `service-validate` | `app-validate` |
-| Publish | push to `main` | `service-publish` | `docker-publish` |
+| Publish | push to the default branch | `service-publish` | `docker-publish` |
 | Release | a person, `X.Y.Z` | `image-release` | `image-release` |
 | Promote | a person, a version and an environment | `image-promote` | `image-promote` |
 
@@ -58,6 +58,16 @@ accepts only `@refs/tags/v5.<minor>.<patch>`. An image published by a workflow c
 failure shows at the first release, weeks later. A tool that rewrites `uses:` refs to
 commit SHAs must leave these two alone. This repo's releases are immutable, so a tag is as
 fixed as a SHA.
+
+**`main` or `master`: the repository's default branch.** The paths publish and release from
+the default branch, whatever it is called. `service-publish`, `docker-publish` and
+`image-release` read it from the API (the
+[`default-branch`](.github/actions/default-branch/) action) and refuse any other ref, and
+the signature names it, exactly, for each repository. The examples below say `main`; a
+repository whose default branch is `master` writes `master` in their `branches:`. The image
+tags say `main` either way (`main-<sha>`, the alias `main`): they name what the default
+branch published, not the branch. A repository that changes its default branch can no
+longer release the images it published before, since their signature names the old branch.
 
 ### A JVM service
 
@@ -110,8 +120,8 @@ jobs:
       GPR_KEY: ${{ secrets.GPR_KEY }}
 ```
 
-`.github/workflows/release.yml`, run by hand from `main` by the person who releases
-(see [Releasing a published image](#releasing-a-published-image)):
+`.github/workflows/release.yml`, run by hand from the default branch by the person who
+releases (see [Releasing a published image](#releasing-a-published-image)):
 
 ```yaml
 name: Release
@@ -262,8 +272,8 @@ jobs:
       image-check: scripts/verify-image.sh
 ```
 
-`.github/workflows/release.yml`, run by hand from `main` by the person who releases, with
-no secrets:
+`.github/workflows/release.yml`, run by hand from the default branch by the person who
+releases, with no secrets:
 
 ```yaml
 name: Release
@@ -319,13 +329,16 @@ product releases later by retagging a published digest, never by rebuilding
 `docker-publish` takes no secrets, and may be given an `image-check` script such as
 `scripts/verify-image.sh`. Both build the image once, scan it, and only then push it as
 `main-<sha>`, sign it and move the `main` alias. They expose `image` and `digest`; consume
-the digest. They refuse to run from any ref but `refs/heads/main`.
+the digest. They refuse to run from any ref but the repository's default branch.
 
 The caller grants all four permissions above, as the ceiling of the called workflow's
 jobs: `packages: write` pushes, `id-token: write` is for the keyless signing of the
 pushed digest and the attestation of its SBOM (the push job only), and `actions: write`
 lets the push job delete the hand-over artifact. A caller that grants less fails at
-startup. Each workflow has two jobs. `build` holds `contents: read` and `packages: read`
+startup. Each workflow has three jobs. `branch` holds `contents: read` alone and refuses a
+run that is not on the default branch, before any code of the caller runs: it reads the
+branch with the job's token, which never reaches the build job. `build`, which needs it,
+holds `contents: read` and `packages: read`
 and no registry login: the caller's Gradle build, Dockerfile and image check run there,
 and the read-only `GPR_*` pair is given to that job only. It hands the scanned image
 over as a run artifact (`image-<run id>-<attempt>`, one day), reports the artifact's ID,
@@ -373,7 +386,8 @@ To check a digest, call the `verify-signature` action with the digest, the repos
 published it (`cgf-dsi/<name>` or `cgf-studio/<name>`), the publish workflow
 (`service-publish` or `docker-publish`) and the major (default `5`). It accepts only the
 platform publish workflow at a release tag of that major, for that repository, on a push
-to `main`, issued by GitHub's OIDC provider: an exact identity, not "any workflow of the
+to its default branch (`branch`, `main` unless given; `image-release` passes the one it
+read), issued by GitHub's OIDC provider: an exact identity, not "any workflow of the
 organisation", which would let any workflow sign an image that passes. This is why the
 publish workflows must be called by release tag (see [Usage](#usage)). The policy is
 `.github/actions/verify-signature/policy.py`, with its tests, so that no product writes its
@@ -520,17 +534,18 @@ setting. GitHub documents deletion with the `GITHUB_TOKEN` as a public preview.
 
 ### Releasing a published image
 
-`image-release` promotes an image that was published from `main` to `vX.Y.Z`, without
-rebuilding it. The caller is a manual workflow, run from `main` by the person who releases
-(`release.yml`, above; `publish-workflow` names the workflow that published the image).
+`image-release` promotes an image that was published from the default branch to `vX.Y.Z`,
+without rebuilding it. The caller is a manual workflow, run from the default branch by the
+person who releases (`release.yml`, above; `publish-workflow` names the workflow that
+published the image).
 It asks no commit status: since `platform-gitops` ADR-018 a release no longer waits for an
 environment to report the commit healthy, as staging proves a release before Promote
 takes it to prod.
 
 The `check` job, which writes nothing, finds the commit (the
 [`release-commit`](.github/actions/release-commit/) action): the full SHA given, which
-must be one of the last 100 commits of `main`, or by default the commit that the alias
-`main` names, the newest image that was published, signed and attested, read the way
+must be one of the last 100 commits of the default branch, or by default the commit that
+the alias `main` names, the newest image that was published, signed and attested, read the way
 [`main-alias`](.github/actions/main-alias/) reads it. With no commit given, a `main` that
 names no commit, or one outside those 100, is refused. It then reads the digest of
 `ghcr.io/<owner>/<image-name>:main-<sha>`, and refuses the version if `refs/tags/vX.Y.Z`
@@ -724,7 +739,7 @@ needs the Admin role on the package (see
 (`service-publish` or `docker-publish`), `exceptions-file`
 (`.github/vulnerability-exceptions.json`). Outputs `digest`, `tag`. No secrets, never
 `secrets: inherit`. Callers grant `contents: write` and `packages: write`; the workflow
-refuses any run that is not on `main`, a pull request's included. The gate is
+refuses any run that is not on the default branch, a pull request's included. The gate is
 `high`, with no input to change it (see
 [Releasing a published image](#releasing-a-published-image)).
 
@@ -861,17 +876,18 @@ moving `v2` alias — a moving tag is `@master` with better manners.
     main-guard/               classifies pushed commits, opens a `main-guard` issue per bad one
     main-alias/               decides whether `main` may move: forward only, never behind
     registry-cleanup/         deletes old main-* package versions, keeps what may deploy
-    release-commit/           the commit of main to release: the one asked for, or the one `main` names
+    default-branch/           refuses a run off the repository's default branch, main or master
+    release-commit/           the commit to release: the one asked for, or the one `main` names
     validate-release-version/ strict semver check + "release must be new", env-only
     verify-signature/         exact-identity check of a digest's cosign signature and SBOM attestation; can write the SBOM
     gitops-promote/           writes one version in a GitOps checkout, commits and pushes it, rebasing on a race
     workflow-audit/           actionlint + zizmor + gitleaks over the checkout, with the default zizmor policy
   workflows/
     service-validate.yml      PR build and workflow audit, no write scope
-    service-publish.yml       every push to main: build once, scan, push main-<sha>, sign, move main
+    service-publish.yml       every push to the default branch: build, scan, push main-<sha>, sign, move main
     docker-publish.yml        the same publication for Dockerfile apps
     app-validate.yml          PR build, check and scan of a Dockerfile app's image, no push
-    image-release.yml         manual: tag a published digest of main as vX.Y.Z, verified, no rebuild
+    image-release.yml         manual: tag a published digest as vX.Y.Z, verified, no rebuild
     image-promote.yml         manual: write a released vX.Y.Z@digest to an environment of the GitOps repository
     main-guard.yml            every push to main: flag commits without a green, merged PR
     registry-cleanup.yml      scheduled: delete main-* images older than 30 days (dry run first)

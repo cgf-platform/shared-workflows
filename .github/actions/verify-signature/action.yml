@@ -2,7 +2,7 @@ name: Verify signature
 description: >-
   Verifies that an image digest carries the keyless cosign signature, and the SPDX SBOM
   attestation, of the platform publish workflow: that workflow at a release tag of the given
-  major, run for the given repository on a push to main. The identity is exact and lives in
+  major, run for the given repository on a push to its default branch. The identity is exact and lives in
   policy.py beside this action, with its tests, so that no product writes its own. Fails
   when the digest has no such signature or attestation, or when an input is refused (a tag
   instead of a digest, a wildcard repository, a workflow that does not publish). With
@@ -24,6 +24,12 @@ inputs:
     description: The major version of the platform workflows that signed it
     required: false
     default: "5"
+  branch:
+    description: >-
+      The repository's default branch, which the publication ran on: `main` or `master`.
+      image-release passes the one it read; the default is `main`
+    required: false
+    default: main
   sbom-output:
     description: >-
       Path of a file to write the SPDX document of the verified SBOM attestation to, as JSON.
@@ -59,6 +65,7 @@ runs:
         REPOSITORY: ${{ inputs.repository }}
         PUBLISH_WORKFLOW: ${{ inputs.publish-workflow }}
         MAJOR: ${{ inputs.major }}
+        BRANCH: ${{ inputs.branch }}
         SBOM_OUTPUT: ${{ inputs.sbom-output }}
         ACTION_PATH: ${{ github.action_path }}
       run: |

@@ -12,7 +12,9 @@ What the certificate says, for a job that runs in a reusable workflow:
 - its subject (the SAN) is the REUSABLE workflow's own ref, GitHub's `job_workflow_ref`:
   the platform publish workflow at the release tag the caller pinned;
 - the repository, ref and trigger extensions describe the CALLER's run: the product
-  repository, `refs/heads/main`, and the event, `push`;
+  repository, its default branch, and the event, `push`. The default branch is the one the
+  publish workflows run on, `main` or `master` whatever the repository chose; the caller
+  names it (`main` unless told), and it is exact: one branch for one repository;
 - the issuer is GitHub's OIDC provider.
 The subject is matched with one anchored regular expression, which is not satisfied by a
 v4 workflow, another workflow of this repository, another repository of the same
@@ -42,8 +44,10 @@ IDENTITY_TEMPLATE = (
 PUBLISH_WORKFLOWS = ("service-publish", "docker-publish")
 # The publish workflows of v4 and before never signed anything.
 FIRST_SIGNING_MAJOR = 5
-SIGNED_REF = "refs/heads/main"
 SIGNED_TRIGGER = "push"
+# A plain branch name: segments that start with a letter, a digit or `_`, of letters, digits,
+# `.`, `_` and `-`, joined by `/`. No `..`, no wildcard, nothing that could end a flag's value.
+BRANCH = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*(?:/[A-Za-z0-9_][A-Za-z0-9._-]*)*")
 
 # A repository of the organisations that publish images, exactly one level, no wildcard.
 REPOSITORY = re.compile(r"(?:cgf-dsi|cgf-studio)/[A-Za-z0-9._-]+")
@@ -56,14 +60,15 @@ IMAGE = re.compile(rf"{_HOST}(?:/{_PATH_COMPONENT})+@sha256:[0-9a-f]{{64}}")
 WHOLE_NUMBER = re.compile(r"[0-9]+")
 
 
-def verify_args(image: str, repository: str, publish_workflow: str, major: int) -> list[str]:
+def verify_args(image: str, repository: str, publish_workflow: str, major: int, branch: str = "main") -> list[str]:
     """The `cosign verify` flags for `image`, as `--flag=value` arguments.
 
     `image` is not one of them: it is checked here, and the caller passes it last. The same
     flags serve `cosign verify-attestation`. Raises ValueError, naming the input, when
     `image` is not `name@sha256:<digest>`, `repository` is not `cgf-dsi/<name>` or
     `cgf-studio/<name>`, `publish_workflow` is not `service-publish` or `docker-publish`,
-    or `major` is not a whole number of a major whose publish workflows sign.
+    `major` is not a whole number of a major whose publish workflows sign, or `branch`, the
+    repository's default branch, is not a plain branch name.
     """
     if not isinstance(image, str) or not IMAGE.fullmatch(image):
         raise ValueError(
@@ -84,12 +89,17 @@ def verify_args(image: str, repository: str, publish_workflow: str, major: int) 
             f"major {major!r} is not a whole number of {FIRST_SIGNING_MAJOR} or more: "
             f"the publish workflows sign from v{FIRST_SIGNING_MAJOR} on"
         )
+    if not isinstance(branch, str) or not BRANCH.fullmatch(branch):
+        raise ValueError(
+            f"branch {branch!r} is not a plain branch name: the repository's default branch, "
+            "main or master, which the publication ran on"
+        )
     identity = IDENTITY_TEMPLATE.format(workflow=publish_workflow, major=major)
     return [
         f"--certificate-identity-regexp={identity}",
         f"--certificate-oidc-issuer={CERTIFICATE_ISSUER}",
         f"--certificate-github-workflow-repository={repository}",
-        f"--certificate-github-workflow-ref={SIGNED_REF}",
+        f"--certificate-github-workflow-ref=refs/heads/{branch}",
         f"--certificate-github-workflow-trigger={SIGNED_TRIGGER}",
     ]
 
@@ -107,6 +117,7 @@ def main(environ: Mapping[str, str] = os.environ) -> int:
             environ.get("REPOSITORY", ""),
             environ.get("PUBLISH_WORKFLOW", ""),
             parse_major(environ.get("MAJOR", "")),
+            environ.get("BRANCH", ""),
         )
     except ValueError as error:
         print(error, file=sys.stderr)

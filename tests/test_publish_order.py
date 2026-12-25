@@ -68,6 +68,7 @@ SERVICE_PUBLISH = "service-publish.yml"
 DOCKER_PUBLISH = "docker-publish.yml"
 PUBLISH_WORKFLOWS = (SERVICE_PUBLISH, DOCKER_PUBLISH)
 
+BRANCH_JOB = "branch"
 BUILD_JOB = "build"
 PUSH_JOB = "push"
 SCAN_ACTION = "anchore/scan-action@"
@@ -491,7 +492,9 @@ def push_steps_problems(steps: list[dict]) -> list[str]:
 def order_violations(workflow: dict) -> list[str]:
     """The mistakes below, in this workflow, that would let an unscanned image out.
 
-    Checked: the two jobs; that the push job needs only the build job and cannot run after a
+    Checked: the three jobs (the branch job's own rule is tested apart, in
+    test_publication_from_anything_but_the_default_branch_is_refused_before_any_code_of_the_caller);
+    that the push job needs only the build job and cannot run after a
     failed one; in the build job, the steps that must exist once each, their order, the
     registry writes (see RUN_REGISTRY_WRITE), the login, `if:` on the scan and the gate and
     `continue-on-error` from the scan to the hand-over; in the push job, the steps that must
@@ -502,8 +505,8 @@ def order_violations(workflow: dict) -> list[str]:
     empty list means none was found.
     """
     jobs = workflow.get("jobs") if isinstance(workflow, dict) else None
-    if not isinstance(jobs, dict) or set(jobs) != {BUILD_JOB, PUSH_JOB}:
-        return [f"expected exactly the jobs {BUILD_JOB} and {PUSH_JOB}"]
+    if not isinstance(jobs, dict) or set(jobs) != {BRANCH_JOB, BUILD_JOB, PUSH_JOB}:
+        return [f"expected exactly the jobs {BRANCH_JOB}, {BUILD_JOB} and {PUSH_JOB}"]
     return (
         push_job_problems(job_of(workflow, PUSH_JOB))
         + build_job_problems(steps_of(workflow, BUILD_JOB))
@@ -632,25 +635,40 @@ class PublishOrderTest(unittest.TestCase):
         self.assertLess(check, index_of(steps, is_scan))
         self.assertFalse(is_set(steps[check].get("continue-on-error")))
 
-    def test_publication_from_anything_but_main_is_refused_first_in_the_build_job(self) -> None:
+    def test_publication_from_anything_but_the_default_branch_is_refused_before_any_code_of_the_caller(self) -> None:
+        # main or master, whatever the repository's default branch is (default-branch). Its own
+        # job, which the build job needs: reading the branch takes the token, and the build job,
+        # which runs the caller's code, never holds one.
         for name in PUBLISH_WORKFLOWS:
             with self.subTest(name):
-                first = steps_of(read(name), BUILD_JOB)[0]
+                workflow = read(name)
+                branch = job_of(workflow, BRANCH_JOB)
+                only = branch["steps"]
 
-                self.assertIn('"$GITHUB_REF" != "refs/heads/main"', first["run"])
-                self.assertIn("exit 1", first["run"])
+                self.assertEqual({"contents": "read"}, branch["permissions"])
+                self.assertEqual(1, len(only))
+                self.assertTrue(
+                    str(only[0].get("uses", "")).startswith("cgf-platform/shared-workflows/.github/actions/default-branch@")
+                )
+                self.assertEqual({"github-token": "${{ github.token }}"}, only[0]["with"])
+                for job in (branch, only[0]):
+                    self.assertNotIn("if", job)
+                    self.assertNotIn("continue-on-error", job)
+                self.assertEqual(BRANCH_JOB, job_of(workflow, BUILD_JOB).get("needs"))
+                self.assertNotIn("if", job_of(workflow, BUILD_JOB))
+                self.assertNotIn("refs/heads/main", read_text(name))
 
 
 class PublishJobsTest(unittest.TestCase):
     """The two jobs: what each holds, and how the image gets from one to the other."""
 
-    def test_the_workflow_grants_nothing_and_has_the_two_jobs(self) -> None:
+    def test_the_workflow_grants_nothing_and_has_the_three_jobs(self) -> None:
         for name in PUBLISH_WORKFLOWS:
             with self.subTest(name):
                 workflow = read(name)
 
                 self.assertEqual({}, workflow["permissions"])
-                self.assertEqual({BUILD_JOB, PUSH_JOB}, set(workflow["jobs"]))
+                self.assertEqual({BRANCH_JOB, BUILD_JOB, PUSH_JOB}, set(workflow["jobs"]))
 
     def test_build_job_has_no_write_scope(self) -> None:
         for name in PUBLISH_WORKFLOWS:
