@@ -23,6 +23,11 @@ name: service-validate
 # GitHub withholds secrets from fork PRs, which fall back to GITHUB_TOKEN. Never
 # call this workflow from a `pull_request_target` trigger.
 #
+# Beside the build, the workflow audit (actionlint and zizmor) runs over the caller's own
+# workflows and actions, so no product repo keeps a copy of that job. It asks for
+# `contents: read` only, which the grant below already covers, so a fork pull request can
+# start it.
+#
 # Callers must grant exactly:
 #   permissions:
 #     contents: read
@@ -62,6 +67,21 @@ on:
         required: false
         type: number
         default: 30
+      zizmor-config:
+        description: >-
+          Path, from the repo root, of the zizmor policy file for the workflow audit.
+          Empty (default) uses the policy that ships with the audit action.
+        required: false
+        type: string
+        default: ""
+      secret-scan:
+        description: >-
+          Scan the checked-out tree for committed secrets with gitleaks, as part of the
+          workflow audit, and fail on any finding. `false` skips the scan; a
+          `.gitleaks.toml` at the root of the repo is its policy.
+        required: false
+        type: boolean
+        default: true
 
 concurrency:
   group: validate-${{ inputs.service-name }}-${{ github.ref }}
@@ -86,7 +106,7 @@ jobs:
           persist-credentials: false   # validation never pushes; keep the token out of .git/config
 
       - name: Set up JVM build
-        uses: cgf-platform/shared-workflows/.github/actions/setup-jvm@v4.1.0
+        uses: cgf-platform/shared-workflows/.github/actions/setup-jvm@v5.1.0
         with:
           java-version: ${{ inputs.java-version }}
 
@@ -103,6 +123,16 @@ jobs:
       # names are worth surfacing.
       - name: Report tests and coverage
         if: ${{ !cancelled() }}
-        uses: cgf-platform/shared-workflows/.github/actions/jvm-report@v4.1.0
+        uses: cgf-platform/shared-workflows/.github/actions/jvm-report@v5.1.0
         with:
           service-name: ${{ inputs.service-name }}
+
+  # The audit lives in its own reusable workflow so that every pipeline runs the same
+  # tool versions; this job only passes the caller's policy file to it.
+  workflow-audit:
+    permissions:
+      contents: read
+    uses: cgf-platform/shared-workflows/.github/workflows/workflow-audit.yml@v5.1.0
+    with:
+      zizmor-config: ${{ inputs.zizmor-config }}
+      secret-scan: ${{ inputs.secret-scan }}

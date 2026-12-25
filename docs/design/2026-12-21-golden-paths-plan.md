@@ -95,7 +95,7 @@
 
 - [ ] **Step 1: Tests** — `test_image_job_runs_on_schedule` (its `if:` is true when `github.event_name == 'schedule'` whatever `changes` says), `test_image_scan_order` (build → record ID → image-check → scan → gate, gate without `if:`), `test_image_never_pushed` (no `docker push`, no login, no `packages: write`), `test_verify_skipped_when_command_empty`.
 - [ ] **Step 2:** Run → fail.
-- [ ] **Step 3:** Port `batio-app`'s `changes` and `image` jobs (paths from the input, via the same filter action it uses today), the `client` job without the contract step (product-specific), keeping its CycloneDX SBOM step (exact version `@cyclonedx/cyclonedx-npm@4.2.1`, artifact `sbom-client`, 7 days) when `node-version` is set.
+- [ ] **Step 3:** Port `batio-app`'s `changes` and `image` jobs (paths from the input, via the same filter action it uses today), the `client` job without the contract step (product-specific), keeping its CycloneDX SBOM step (exact version `@cyclonedx/cyclonedx-npm@4.2.1`, artifact `sbom-client-<run id>-<attempt>`, 7 days) when `node-version` is set.
 - [ ] **Step 4:** Green. Commit `feat(app-validate): build, check and scan a Dockerfile app's image on pull requests`.
 
 ### Task 5: Publish — separate push job, pinned builder, build records, JRE fact (findings 3, 8, 9, 11)

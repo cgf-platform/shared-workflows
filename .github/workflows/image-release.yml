@@ -1,0 +1,413 @@
+name: image-release
+
+# Releases an image that already ran healthy in development, without rebuilding it.
+#
+# A product publishes every push to main as main-<commit sha> (service-publish or
+# docker-publish), signed and with its SBOM attested, and the cluster reports the commit
+# status dev/healthy on the commit once that image runs healthy. This workflow takes such a
+# commit (by default the newest one that carries dev/healthy as success, among the last 100
+# commits of main) and gives its digest the tag vX.Y.Z and a GitHub Release. The digest is
+# the image that ran; the tag is a registry-side copy of it, so nothing is built, and
+# nothing that the tag names was not verified, scanned and gated just before.
+#
+# Two jobs. `check` holds no write scope. It finds the commit, reads the digest of its
+# main-<sha> image, refuses a version that already exists (the git tag or the registry tag:
+# a tag is never moved), verifies the digest's signature and SBOM attestation against the
+# exact identity of the platform publish workflow, for the calling repository and the
+# publish-workflow input (the verify-signature action's policy; never a pattern), scans the
+# digest again against today's vulnerability database and gates on the result. `release`
+# needs `check`, and only it holds the write scopes: it copies the tag registry-side, then
+# cuts the GitHub Release at the chosen commit with the verified SBOM attached. No job
+# checks out or runs the caller's code; the one thing read from the caller's repository is
+# its exceptions file, through the API.
+#
+# The vulnerability exceptions are those of the commit being released: the file named by the
+# exceptions-file input (default .github/vulnerability-exceptions.json, as in publish), read
+# at that commit through the contents API, with no checkout. A missing file means no
+# exceptions; any other API error fails the job. A caller that gives publish another path
+# passes the same path here.
+#
+# A release is refused when the run is not on main, when the version is not X.Y.Z or has a
+# GitHub Release, when the commit is not healthy, when main-<sha> is not in the registry (the
+# registry cleanup keeps the image of the most recent healthy commit), when the version
+# exists, when the signature or the attestation does not verify, and when the rescan finds a
+# fixable finding at the cutoff that no exception covers.
+#
+# The tag is checked twice: in `check`, and again in `release` right before the copy, so a
+# tag created in between (by hand, or by a run that is not this workflow) is refused and not
+# moved. A re-run, of the failed jobs or of all, once the tag exists is refused for the same
+# reason: if `release` fails after the tag copy, the tag names the verified digest, and the
+# GitHub Release is then created by hand (see the README).
+#
+# Callers must grant exactly:
+#   permissions:
+#     contents: write    # the GitHub Release and its git tag
+#     packages: write    # the registry tag
+#     statuses: read     # dev/healthy
+# No secrets (never `secrets: inherit`). The calling workflow is a manual one
+# (workflow_dispatch) and runs from main.
+
+on:
+  workflow_call:
+    inputs:
+      image-name:
+        description: Image name; the image is ghcr.io/<owner>/<image-name>, as published
+        required: true
+        type: string
+      version:
+        description: >-
+          Version to release, MAJOR.MINOR.PATCH with no leading v. The image is tagged
+          v<version> and the GitHub Release is named v<version>.
+        required: true
+        type: string
+      commit:
+        description: >-
+          Full SHA of the commit of main to release. It must carry the commit status
+          dev/healthy as success. Empty (default) takes the newest such commit among the
+          last 100 commits of main.
+        required: false
+        type: string
+        default: ""
+      publish-workflow:
+        description: >-
+          The platform workflow that published the image, service-publish or docker-publish.
+          The signature is verified against that workflow.
+        required: true
+        type: string
+      exceptions-file:
+        description: >-
+          Path, in the calling repository, to a JSON list of time-boxed vulnerability
+          exceptions {id, owner, reason, expires: YYYY-MM-DD}, read at the released commit.
+          Absent file = no exceptions. Use the path given to the publish workflow.
+        required: false
+        type: string
+        default: .github/vulnerability-exceptions.json
+    outputs:
+      digest:
+        description: Registry digest (sha256:...) that was released, the deployment identity
+        value: ${{ jobs.release.outputs.digest }}
+      tag:
+        description: The release tag, vMAJOR.MINOR.PATCH
+        value: ${{ jobs.release.outputs.tag }}
+
+# One release of a repository at a time: two releases racing for the same version would
+# both pass the check for an existing tag. A release is never cancelled half-way, and GitHub
+# drops a queued one when a newer one arrives.
+concurrency:
+  group: image-release-${{ github.repository }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  # Nothing here writes, to the registry or to GitHub. Everything the release job may rely on
+  # (the digest, the verified SBOM, the gate) is produced here, and the job fails closed.
+  check:
+    name: Check ${{ inputs.image-name }} for release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read    # read the image, its signature and its attestation
+      statuses: read    # find the commit that carries dev/healthy
+    env:
+      SEVERITY_CUTOFF: high
+    outputs:
+      image: ${{ steps.image.outputs.image }}
+      digest: ${{ steps.digest.outputs.digest }}
+      tag: ${{ steps.version.outputs.tag }}
+      commit: ${{ steps.commit.outputs.commit }}
+      sbom-artifact-id: ${{ steps.sbom.outputs.artifact-id }}
+    steps:
+      # The dev/healthy search and the exceptions file read the repository's main, and a
+      # release is a release of main.
+      - name: Refuse to release from anything but main
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error title=Not main::image-release releases a commit of main, from a run on main, not on $GITHUB_REF."
+            exit 1
+          fi
+
+      # The same rule as the package name of registry-cleanup, so that what is released is
+      # a name that can be a package. The owner is lower-cased: registry names are.
+      - name: Name the image
+        id: image
+        env:
+          IMAGE_NAME: ${{ inputs.image-name }}
+        run: |
+          set -euo pipefail
+          pattern='^[a-z0-9]+([._-][a-z0-9]+)*(/[a-z0-9]+([._-][a-z0-9]+)*)*$'
+          if [[ ! "$IMAGE_NAME" =~ $pattern ]]; then
+            echo "::error title=Bad image name::image-name '$IMAGE_NAME' is not a container package name: lowercase letters and digits, joined by '.', '_' or '-', and '/' between names."
+            exit 1
+          fi
+          owner=$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
+          echo "image=ghcr.io/$owner/$IMAGE_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Validate the version
+        id: version
+        uses: cgf-platform/shared-workflows/.github/actions/validate-release-version@v5.1.0
+        with:
+          version: ${{ inputs.version }}
+          github-token: ${{ github.token }}
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Find the commit that ran healthy
+        id: commit
+        uses: cgf-platform/shared-workflows/.github/actions/find-healthy-commit@v5.1.0
+        with:
+          repository: ${{ github.repository }}
+          commit: ${{ inputs.commit }}
+          github-token: ${{ github.token }}
+
+      # The digest is read from the registry for the commit that will be released, and from
+      # nowhere else: it is what is verified, scanned, gated, tagged and reported. Whatever
+      # goes wrong stops the job; the registry's own words are in the message, so a refusal or
+      # an outage is not read as an image that was never published.
+      - name: Read the digest of main-<sha>
+        id: digest
+        env:
+          IMAGE: ${{ steps.image.outputs.image }}
+          COMMIT: ${{ steps.commit.outputs.commit }}
+        run: |
+          set -euo pipefail
+          registry_errors=$(mktemp)
+          trap 'rm -f "$registry_errors"' EXIT
+          digest=$(docker buildx imagetools inspect "$IMAGE:main-$COMMIT" --format '{{json .Manifest}}' 2> "$registry_errors" \
+                   | jq -r '.digest // empty') || digest=""
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            said=$(tr '\n' ' ' < "$registry_errors")
+            echo "::error title=No image::$IMAGE:main-$COMMIT has no digest in the registry: it was never published, or the registry cleanup deleted it, or the registry could not be read (the registry said: ${said:-nothing}). Release a commit whose image is still published."
+            exit 1
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "Releasing $IMAGE@$digest, published from commit $COMMIT."
+
+      # A tag is never moved. Asked after the digest is known, so that a registry that
+      # answers "not found" for lack of access has already failed on the image itself.
+      # `matching-refs` matches by prefix, so the answer is filtered to the exact ref.
+      # Anything but an exact "not found" from the registry is not an answer.
+      - name: Refuse a version that already exists
+        id: tag-free
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ steps.image.outputs.image }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" --jq '.[].ref')
+          if printf '%s\n' "$refs" | grep -qFx "refs/tags/$TAG"; then
+            echo "::error title=Tag exists::refs/tags/$TAG already exists in $GITHUB_REPOSITORY. A tag is never moved: release the next version."
+            exit 1
+          fi
+          registry_errors=$(mktemp)
+          trap 'rm -f "$registry_errors"' EXIT
+          if docker buildx imagetools inspect "$IMAGE:$TAG" > /dev/null 2> "$registry_errors"; then
+            echo "::error title=Tag exists::$IMAGE:$TAG already exists in the registry. A tag is never moved: release the next version."
+            exit 1
+          fi
+          if ! grep -qE ': not found$' "$registry_errors"; then
+            echo "::error title=Registry unreadable::Cannot tell whether $IMAGE:$TAG exists: $(cat "$registry_errors")"
+            exit 1
+          fi
+
+      # The identity is exact and lives in the verify-signature action's policy: the platform
+      # publish workflow at a release tag, for the calling repository (never an input), on a
+      # push to main. The SBOM that is attached to the release is the one of the attestation
+      # that verified.
+      - name: Verify the signature and the SBOM attestation
+        id: verify
+        uses: cgf-platform/shared-workflows/.github/actions/verify-signature@v5.1.0
+        with:
+          image: ${{ steps.image.outputs.image }}@${{ steps.digest.outputs.digest }}
+          repository: ${{ github.repository }}
+          publish-workflow: ${{ inputs.publish-workflow }}
+          sbom-output: ${{ runner.temp }}/sbom.spdx.json
+
+      # The exceptions of the commit that is released, through the contents API at that commit:
+      # no checkout, so no file of the caller's repository but this one is ever on the runner.
+      # A 404 is an absent file, which means no exceptions (the gate's rule); every other
+      # answer that is not a base64 file stops the job, since reading "no exceptions" from an
+      # outage would fail a release that has some, and reading them from the wrong ref would
+      # accept findings that are not excepted.
+      - name: Read the vulnerability exceptions
+        id: exceptions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ steps.commit.outputs.commit }}
+          EXCEPTIONS_FILE: ${{ inputs.exceptions-file }}
+        run: |
+          set -euo pipefail
+          pattern='^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$'
+          if [[ ! "$EXCEPTIONS_FILE" =~ $pattern || "/$EXCEPTIONS_FILE/" == *"/./"* || "/$EXCEPTIONS_FILE/" == *"/../"* ]]; then
+            echo "::error title=Bad exceptions path::exceptions-file '$EXCEPTIONS_FILE' is not a path inside the repository: letters, digits, '.', '_' and '-', joined by '/', with no '.' or '..' segment."
+            exit 1
+          fi
+          body=$(mktemp)
+          errors=$(mktemp)
+          trap 'rm -f "$body" "$errors"' EXIT
+          file="$RUNNER_TEMP/vulnerability-exceptions.json"
+          if gh api "repos/$GITHUB_REPOSITORY/contents/$EXCEPTIONS_FILE?ref=$COMMIT" > "$body" 2> "$errors"; then
+            if ! jq -e '.type == "file" and .encoding == "base64"' "$body" > /dev/null 2>&1; then
+              echo "::error title=Exceptions unreadable::$EXCEPTIONS_FILE at commit $COMMIT is not a regular file."
+              exit 1
+            fi
+            jq -r '.content' "$body" | tr -d '\n' | base64 -d > "$file"
+            echo "file=$file" >> "$GITHUB_OUTPUT"
+          elif grep -qF '(HTTP 404)' "$errors"; then
+            echo "file=" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error title=Exceptions unreadable::Cannot read $EXCEPTIONS_FILE at commit $COMMIT: $(cat "$errors")"
+            exit 1
+          fi
+
+      # Today's vulnerability database against the digest that will be tagged. The same scan
+      # as the publish workflows' (same pin, cutoff and only-fixed), by digest, from the
+      # registry.
+      - name: Scan the digest for vulnerabilities
+        id: scan
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          image: ${{ steps.image.outputs.image }}@${{ steps.digest.outputs.digest }}
+          fail-build: false   # the gate step below decides, with a readable report
+          severity-cutoff: ${{ env.SEVERITY_CUTOFF }}
+          only-fixed: true
+          output-format: sarif
+
+      - name: Gate on vulnerabilities
+        id: gate
+        uses: cgf-platform/shared-workflows/.github/actions/vulnerability-gate@v5.1.0
+        with:
+          sarif-file: ${{ steps.scan.outputs.sarif }}
+          severity-cutoff: ${{ env.SEVERITY_CUTOFF }}
+          exceptions-file: ${{ steps.exceptions.outputs.file }}
+
+      # After the gate, so that nothing leaves this job for the release job before every
+      # check has passed. Kept 7 days, like the other records. The release job fetches it by
+      # ID, which holds for the whole run, so a re-run of that job alone still finds it.
+      - name: Keep the SBOM for the release
+        id: sbom
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom-release-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sbom.spdx.json
+          retention-days: 7
+          if-no-files-found: error
+
+  # The only job with a write scope. It runs only when `check` passed, takes everything it
+  # needs from it, and runs none of the caller's code.
+  release:
+    name: Tag and release
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write   # the GitHub Release, and the git tag it creates
+      packages: write   # the registry tag
+    env:
+      IMAGE: ${{ needs.check.outputs.image }}
+      DIGEST: ${{ needs.check.outputs.digest }}
+      TAG: ${{ needs.check.outputs.tag }}
+      COMMIT: ${{ needs.check.outputs.commit }}
+    outputs:
+      digest: ${{ needs.check.outputs.digest }}
+      tag: ${{ needs.check.outputs.tag }}
+    steps:
+      # Before the first write: a release that cannot get its SBOM is not started.
+      - name: Download the SBOM
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.check.outputs.sbom-artifact-id }}
+          path: ${{ runner.temp }}/sbom
+
+      # The tag copy below cannot be undone, so the last thing that can still fail locally is
+      # checked before it: the download put a file where the release will read it, and the file
+      # is an SPDX document, not an empty or foreign one. A release that cannot attach its SBOM
+      # is not started, and nothing has been tagged or created when it stops here.
+      - name: Check the SBOM before anything is written
+        id: sbom-check
+        run: |
+          set -euo pipefail
+          if ! jq -e '(.spdxVersion // "") | startswith("SPDX-")' "$RUNNER_TEMP/sbom/sbom.spdx.json" > /dev/null; then
+            echo "::error title=SBOM unusable::The SBOM of the check job is missing, empty or not an SPDX document. Nothing has been tagged or released yet: run the release again."
+            exit 1
+          fi
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The check of `check`, again, on the tag as it is now: the version was free when `check`
+      # ran, and the copy below would move a tag that has appeared since. Kept the very same
+      # script (a test pins that), and kept right before the copy.
+      - name: Refuse a version that already exists
+        id: tag-free
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" --jq '.[].ref')
+          if printf '%s\n' "$refs" | grep -qFx "refs/tags/$TAG"; then
+            echo "::error title=Tag exists::refs/tags/$TAG already exists in $GITHUB_REPOSITORY. A tag is never moved: release the next version."
+            exit 1
+          fi
+          registry_errors=$(mktemp)
+          trap 'rm -f "$registry_errors"' EXIT
+          if docker buildx imagetools inspect "$IMAGE:$TAG" > /dev/null 2> "$registry_errors"; then
+            echo "::error title=Tag exists::$IMAGE:$TAG already exists in the registry. A tag is never moved: release the next version."
+            exit 1
+          fi
+          if ! grep -qE ': not found$' "$registry_errors"; then
+            echo "::error title=Registry unreadable::Cannot tell whether $IMAGE:$TAG exists: $(cat "$registry_errors")"
+            exit 1
+          fi
+
+      # A copy made in the registry, of the digest that was verified, scanned and gated:
+      # nothing is built, pulled or pushed from this runner. `--prefer-index=false` copies a
+      # single image manifest as it is; buildx's default wraps it in a new index, which is
+      # another digest than the one that was signed. The tag is read back and must name the
+      # digest. The tag was found free just above, and releases of a repository do not overlap.
+      - name: Tag the digest
+        id: tag-image
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create --prefer-index=false --tag "$IMAGE:$TAG" "$IMAGE@$DIGEST"
+          tagged=$(docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{json .Manifest}}' \
+                   | jq -r '.digest // empty') || tagged=""
+          if [ "$tagged" != "$DIGEST" ]; then
+            echo "::error title=Tag mismatch::$IMAGE:$TAG resolves to '${tagged:-nothing}', not the verified $DIGEST."
+            exit 1
+          fi
+          echo "**Tagged** \`$IMAGE@$DIGEST\` as \`$TAG\`" >> "$GITHUB_STEP_SUMMARY"
+
+      # The tag of the release is created by GitHub at the chosen commit. gh uploads the
+      # asset to a draft release and publishes it once the upload is done; it refuses a tag
+      # that already has a published release.
+      - name: Cut the GitHub Release
+        id: github-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sbom="$RUNNER_TEMP/${IMAGE##*/}-$TAG.spdx.json"
+          cp "$RUNNER_TEMP/sbom/sbom.spdx.json" "$sbom"
+          notes=$(cat <<EOF
+          Image \`$IMAGE@$DIGEST\`, released from commit $COMMIT, which ran healthy in development (\`dev/healthy\`). The tag is a registry-side copy of that digest: nothing was rebuilt. Its signature and SBOM attestation were verified and the digest was scanned again before this release.
+          EOF
+          )
+          gh release create "$TAG" "$sbom#SBOM (SPDX JSON)" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$COMMIT" \
+            --title "$TAG" \
+            --notes "$notes" \
+            --generate-notes

@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
 # Cut a release of shared-workflows.
 #
-# Exists because the reusable workflows reference their own composite actions by
-# tag, and GitHub does not allow expressions in `uses:`. Every release must
-# therefore rewrite those references. Forgetting means the new workflow silently
-# loads the PREVIOUS release's actions -- a failure with no error message.
+# Exists because the reusable workflows reference their own composite actions and
+# reusable workflows by tag, and GitHub does not allow expressions in `uses:`. Every
+# release must therefore rewrite those references. Forgetting means the new workflow
+# silently loads the PREVIOUS release's code -- a failure with no error message.
 #
 #   ./scripts/release.sh v3.0.0          rewrite refs, commit, tag
 #   ./scripts/release.sh v3.0.0 --check  verify only; changes nothing
 #
 set -euo pipefail
 
-SELF_REF='cgf-platform/shared-workflows/.github/actions'
+# Both forms of an internal ref: .github/actions/<name>@ and .github/workflows/<name>.yml@.
+SELF_REF='cgf-platform/shared-workflows/\.github/(actions/[a-z-]+|workflows/[a-z-]+\.yml)'
 version="${1:-}"
 mode="${2:-}"
 
@@ -35,18 +36,18 @@ if [[ "$mode" != "--check" ]] && [[ -n "$(git status --porcelain --untracked-fil
 fi
 
 if [[ "$mode" == "--check" ]]; then
-  stale=$(grep -n "$SELF_REF/[a-z-]*@" "${workflows[@]}" | grep -v "@${version}$" || true)
+  stale=$(grep -nE "${SELF_REF}@" "${workflows[@]}" | grep -v "@${version}$" || true)
   if [[ -n "$stale" ]]; then
-    echo "Internal action references not at ${version}:" >&2
+    echo "Internal action and workflow references not at ${version}:" >&2
     echo "$stale" >&2
     exit 1
   fi
-  echo "All internal action references are at ${version}."
+  echo "All internal action and workflow references are at ${version}."
   exit 0
 fi
 
 for wf in "${workflows[@]}"; do
-  perl -pi -e "s{(${SELF_REF}/[a-z-]+)\@\S+}{\$1\@${version}}g" "$wf"
+  perl -pi -e "s{(${SELF_REF})\@\S+}{\$1\@${version}}g" "$wf"
 done
 
 # Prove the rewrite landed everywhere before creating anything permanent.
@@ -56,7 +57,7 @@ if git diff --quiet; then
   echo "No reference changes; working tree already at ${version}."
 else
   git add "${workflows[@]}"
-  git commit -m "chore(release): point internal action refs at ${version}"
+  git commit -m "chore(release): point internal refs at ${version}"
 fi
 
 if git rev-parse -q --verify "refs/tags/${version}" >/dev/null; then

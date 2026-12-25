@@ -1,10 +1,13 @@
 name: registry-cleanup
 
-# Keeps a product's GHCR package within the free plan's storage. Deletes the versions
-# last updated more than `max-age-days` ago whose tags are all `main-*` (or that have
-# none), and never:
+# Keeps a product's GHCR package within the free plan's storage. Deletes a version only
+# when it was last updated more than `max-age-days` ago and either all its tags are
+# `main-*` (or it has none), or it is the cosign signature and SBOM attestation of an
+# image that is not kept (tag `sha256-<hex of the image digest>`, or with `.sig`, `.att`,
+# `.sbom`): deleting an image deletes its signature in the same run. Never:
 # - a version with any other tag (`v1.2.3`, the `main` alias, `latest`, ...);
 # - the most recent image whose commit carries the commit status `dev/healthy`;
+# - the signature of an image that is kept, a release included;
 # - a manifest that a kept image index references (platform images, attestations).
 #
 # `dry-run` is true by default: the run summary lists what would be deleted and nothing
@@ -63,7 +66,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Delete old main-* images
-        uses: cgf-platform/shared-workflows/.github/actions/registry-cleanup@v4.1.0
+        uses: cgf-platform/shared-workflows/.github/actions/registry-cleanup@v5.1.0
         with:
           package-name: ${{ inputs.package-name }}
           max-age-days: ${{ inputs.max-age-days }}

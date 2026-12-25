@@ -1,0 +1,310 @@
+name: app-validate
+
+# Pre-merge validation for a Dockerfile app, and its weekly vulnerability scan.
+#
+# The pull-request stage of what docker-publish does on `main`: the same build into the
+# runner's Docker engine, the same image check, scan and gate, without the push. A
+# vulnerable image fails here, in the pull request, and not after the merge. Nothing is
+# pushed, no registry login is made, and no job holds more than `contents: read`, so a
+# fork pull request can start every job.
+#
+# Four jobs:
+#   verify          the caller's own checks (`verify-command`), plus a CycloneDX SBOM when
+#                   `node-version` is set; skipped when `verify-command` is empty
+#   changes         does the pull request touch what the image is built from (`image-paths`)
+#   image           build, record, check, scan, gate; runs on every event but a pull request
+#                   (the weekly schedule, a merge group, a manual run) whatever `changes`
+#                   says, since new vulnerabilities are published without any change to the
+#                   repository
+#   workflow-audit  actionlint and zizmor over the caller's workflows and actions
+#
+# Callers grant exactly:
+#   permissions:
+#     contents: read
+# and trigger it from `pull_request` and from a weekly `schedule`. No secrets. Never call
+# it from `pull_request_target`. The caller sets its own `concurrency:`; one here would
+# share the caller's group name and cancel the caller's run.
+
+on:
+  workflow_call:
+    inputs:
+      verify-command:
+        description: >-
+          Shell command that checks the app (format, tests, build, rules), run from the
+          repo root. Empty (default) skips the verify job.
+        required: false
+        type: string
+        default: ""
+      node-version:
+        description: >-
+          Node.js version of the verify job. When set, the job installs the dependencies
+          with `npm ci` (the npm cache is keyed on package-lock.json) before the command
+          and writes a CycloneDX SBOM after it (artifact `sbom-client-<run id>-<attempt>`,
+          kept 7 days).
+          Empty (default): no Node setup, no SBOM; the command runs as it is.
+        required: false
+        type: string
+        default: ""
+      image-paths:
+        description: >-
+          Extended regular expressions, one per line, matched against the pull request's
+          changed paths with `grep -E`; the image is built and checked when one matches.
+          Write the anchors yourself (`^Dockerfile$`, `^src/`). Blank lines are ignored.
+          Empty (default): the image job always runs. Only a pull request reads it: the
+          weekly run, a merge group and a manual run always build and scan the image.
+        required: false
+        type: string
+        default: ""
+      context:
+        description: Docker build context.
+        required: false
+        type: string
+        default: "."
+      image-check:
+        description: >-
+          Path, in the app repo, of an executable script that checks the built image
+          before it is scanned. It runs with IMAGE set to the local image reference, which
+          is also its first argument; a non-zero exit fails the job. Empty (default) runs
+          no check.
+        required: false
+        type: string
+        default: ""
+      severity-cutoff:
+        description: >-
+          Grype threshold that blocks the merge. Paired with only-fixed, so a finding
+          with no available fix reports without blocking.
+        required: false
+        type: string
+        default: high
+      vulnerability-exceptions-file:
+        description: >-
+          Path, in the app repo, to a JSON list of time-boxed exceptions,
+          {id, owner, reason, expires: YYYY-MM-DD}. Absent file = no exceptions;
+          malformed file = the job fails; expired entry = the finding blocks again.
+        required: false
+        type: string
+        default: .github/vulnerability-exceptions.json
+      zizmor-config:
+        description: >-
+          Path, from the repo root, of the zizmor policy file for the workflow audit.
+          Empty (default) uses the policy that ships with the audit action.
+        required: false
+        type: string
+        default: ""
+      secret-scan:
+        description: >-
+          Scan the checked-out tree for committed secrets with gitleaks, as part of the
+          workflow audit, and fail on any finding. `false` skips the scan; a
+          `.gitleaks.toml` at the root of the repo is its policy.
+        required: false
+        type: boolean
+        default: true
+
+# Default deny; each job opts back into exactly what it needs.
+permissions: {}
+
+jobs:
+  verify:
+    name: Verify
+    if: ${{ inputs.verify-command != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Check out ${{ github.repository }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false   # validation never pushes; keep the token out of .git/config
+
+      - name: Set up Node.js
+        if: ${{ inputs.node-version != '' }}
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install the dependencies
+        if: ${{ inputs.node-version != '' }}
+        run: npm ci
+
+      # The caller's one definition of its checks. The command reaches the shell through
+      # the environment, never by interpolation into the script.
+      - name: Verify
+        id: verify
+        env:
+          VERIFY_COMMAND: ${{ inputs.verify-command }}
+        run: bash -eo pipefail -c "$VERIFY_COMMAND"
+
+      # Exact version. Renovate does not read the commands of `run` steps: bump it by hand.
+      - name: Generate the CycloneDX SBOM
+        if: ${{ inputs.node-version != '' }}
+        run: npx @cyclonedx/cyclonedx-npm@4.2.1 --output-file sbom.json
+
+      # Named for the run and its attempt: a re-run of this job uploads again in the same run,
+      # and an artifact name that exists already fails the upload.
+      - name: Upload the SBOM
+        if: ${{ inputs.node-version != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom-client-${{ github.run_id }}-${{ github.run_attempt }}
+          path: sbom.json
+          retention-days: 7
+          if-no-files-found: error
+
+  # Whether the pull request touches anything the image is built from. The weekly run has
+  # no pull request, so this job is skipped there, and `image` runs regardless; it is
+  # skipped too when the caller lists no path, since `image` then always runs.
+  changes:
+    name: Image inputs changed?
+    if: ${{ github.event_name == 'pull_request' && inputs.image-paths != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      image: ${{ steps.filter.outputs.image }}
+    steps:
+      - name: Check out ${{ github.repository }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0   # the diff needs the base commit
+          persist-credentials: false
+
+      - name: List the changes that affect the image
+        id: filter
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          IMAGE_PATHS: ${{ inputs.image-paths }}
+        run: |
+          set -euo pipefail
+          patterns="$RUNNER_TEMP/image-paths.txt"
+          # A blank line is an empty pattern, and an empty pattern matches every path.
+          printf '%s\n' "$IMAGE_PATHS" | sed '/^[[:space:]]*$/d' > "$patterns"
+          # A list with no pattern left matches nothing: build rather than skip for good.
+          if [ ! -s "$patterns" ]; then
+            echo "image=true" >> "$GITHUB_OUTPUT"
+            echo "No image path is listed: the image is built and checked."
+            exit 0
+          fi
+          # Without rename detection a file moved out of an image path is listed by its new path
+          # alone, and without `core.quotepath=off` git quotes and escapes a non-ASCII path, so
+          # an anchored pattern like `^src/` would not match it: either way the image is skipped.
+          changed=$(git -c core.quotepath=off diff --no-renames --name-only "$BASE_SHA" HEAD)
+          # No `grep -q`: with pipefail, an early exit of grep could fail the pipeline on a match.
+          # grep exits 1 when nothing matches and 2 on an invalid pattern: only 1 skips the image.
+          status=0
+          printf '%s\n' "$changed" | grep -E -f "$patterns" >/dev/null || status=$?
+          case "$status" in
+            0)
+              echo "image=true" >> "$GITHUB_OUTPUT"
+              echo "The image inputs changed: the image is built and checked."
+              ;;
+            1)
+              echo "image=false" >> "$GITHUB_OUTPUT"
+              echo "No image input changed: the image is not built."
+              ;;
+            *)
+              echo "::error title=Invalid image-paths::grep exited $status on the image-paths patterns; one per line, extended regular expressions."
+              exit 1
+              ;;
+          esac
+
+  # The same build, check, scan and gate as the platform's docker-publish, which builds the
+  # published image again on `main`: a vulnerable image fails here, in the pull request.
+  image:
+    name: Image (build + check + scan)
+    needs: [changes]
+    # `changes` runs on a pull request with paths listed, and nowhere else: it is skipped on
+    # the weekly run, on a merge group, on a manual run and when no path is listed, and says
+    # nothing then. `!cancelled()` keeps that skip from skipping this job too, and only a
+    # pull request that `changes` found to touch no image path skips the scan: a scan that
+    # does not run must never look like a scan that passed.
+    if: >-
+      ${{ !cancelled() && (github.event_name != 'pull_request' || inputs.image-paths == ''
+      || needs.changes.outputs.image == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      IMAGE: app-validate
+      TAG: local
+    steps:
+      - name: Check out ${{ github.repository }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      # Loaded into the local engine, never pushed: the check and the scan below see the
+      # image that docker-publish would build. The labels are docker-publish's, so the
+      # image check sees the same image here as on `main`. The build reads the layer cache
+      # that docker-publish writes on `main` and never writes one: a pull request would
+      # only fill the cache quota with branch-scoped layers.
+      - name: Build image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        env:
+          # The action uploads a build record on every run; without this it is kept for the
+          # repository's default retention.
+          DOCKER_BUILD_RECORD_RETENTION_DAYS: "7"
+        with:
+          context: ${{ inputs.context }}
+          load: true
+          push: false
+          tags: ${{ env.IMAGE }}:${{ env.TAG }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+
+      # The ID of the exact local image about to be checked and scanned.
+      - name: Record the image ID
+        id: image-id
+        run: |
+          set -euo pipefail
+          image_id=$(docker image inspect --format '{{.Id}}' "$IMAGE:$TAG")
+          echo "id=$image_id" >> "$GITHUB_OUTPUT"
+          echo "Scanning $IMAGE:$TAG, image $image_id"
+
+      # The app's own acceptance of its image (user, routes, headers). The path must
+      # resolve inside the app's checkout.
+      - name: Run the image check
+        id: image-check
+        if: ${{ inputs.image-check != '' }}
+        uses: cgf-platform/shared-workflows/.github/actions/image-check@v5.1.0
+        with:
+          script: ${{ inputs.image-check }}
+          image-ref: ${{ env.IMAGE }}:${{ env.TAG }}
+
+      - name: Scan image for vulnerabilities
+        id: scan
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          image: ${{ env.IMAGE }}:${{ env.TAG }}
+          fail-build: false   # the gate step below decides, with a readable report
+          severity-cutoff: ${{ inputs.severity-cutoff }}
+          only-fixed: true
+          output-format: sarif
+
+      # No `if:`: the gate fails when the scan left no report, so a skipped or empty scan
+      # cannot let an image through.
+      - name: Gate on vulnerabilities
+        uses: cgf-platform/shared-workflows/.github/actions/vulnerability-gate@v5.1.0
+        with:
+          sarif-file: ${{ steps.scan.outputs.sarif }}
+          severity-cutoff: ${{ inputs.severity-cutoff }}
+          exceptions-file: ${{ inputs.vulnerability-exceptions-file }}
+
+  # The audit lives in its own reusable workflow so that every pipeline runs the same
+  # tool versions; this job only passes the caller's policy file to it.
+  workflow-audit:
+    permissions:
+      contents: read
+    uses: cgf-platform/shared-workflows/.github/workflows/workflow-audit.yml@v5.1.0
+    with:
+      zizmor-config: ${{ inputs.zizmor-config }}
+      secret-scan: ${{ inputs.secret-scan }}
