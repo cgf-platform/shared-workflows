@@ -1,0 +1,61 @@
+name: GitOps promote
+description: >-
+  Writes the version of one service in one environment of a GitOps repository that is checked out,
+  in apps/<service>/envs/<environment>/version.yml, as one commit `deploy(<environment>): <service>
+  vX.Y.Z`, and pushes it to the branch of the checkout. The file must exist, and exactly one of its
+  lines must name the image. The version already there writes nothing. A push refused because
+  another commit got there first is rebased and retried; a conflict, or any other refusal, stops
+  with nothing pushed. Every input is checked by promote.py before anything is written.
+
+inputs:
+  directory:
+    description: The checkout of the GitOps repository, on the branch to push to, with a token that can push
+    required: true
+  image-name:
+    description: The service, whose folder is apps/<image-name>
+    required: true
+  environment:
+    description: The environment, whose folder is envs/<environment>
+    required: true
+  image:
+    description: The image without tag or digest, ghcr.io/<owner>/<image-name>
+    required: true
+  tag:
+    description: The released tag, vX.Y.Z
+    required: true
+  digest:
+    description: The digest that the tag names, sha256:...
+    required: true
+  source:
+    description: <owner>/<repository>@<commit> that the version was released from, named in the commit
+    required: true
+  author:
+    description: '"name <email>" of the commit''s author and committer'
+    required: true
+
+outputs:
+  commit:
+    description: The commit pushed, or empty when the environment already had this version
+    value: ${{ steps.promote.outputs.commit }}
+
+runs:
+  using: composite
+  steps:
+    - name: Write, commit and push the version
+      id: promote
+      shell: bash
+      env:
+        GITOPS_DIR: ${{ inputs.directory }}
+        IMAGE_NAME: ${{ inputs.image-name }}
+        ENVIRONMENT: ${{ inputs.environment }}
+        IMAGE: ${{ inputs.image }}
+        TAG: ${{ inputs.tag }}
+        DIGEST: ${{ inputs.digest }}
+        SOURCE: ${{ inputs.source }}
+        AUTHOR: ${{ inputs.author }}
+        PROMOTED_BY: ${{ github.actor }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        python3 -I "$ACTION_PATH/promote.py"

@@ -11,6 +11,41 @@ existing green build. **PATCH** — a fix restoring intended behaviour.
 
 ---
 
+## v5.3.0
+
+The fourth stage of the golden paths, Promote (`platform-gitops` ADR-018): a released version
+is deployed by writing it to an environment of the tenant's GitOps repository, which Argo CD
+syncs. Nothing changes for a workflow that a product already calls.
+
+**New**
+- **`image-promote`**, a reusable workflow that a product's manual `promote.yml` calls with
+  `image-name`, `version`, `environment`, `gitops-repository` and `app-client-id`, and the
+  secret `PROMOTE_APP_PRIVATE_KEY`. Its `check` job, read-only, refuses a version that is not
+  a published GitHub Release of the calling repository, so a candidate `main-<sha>` is never
+  promoted, and reads the digest that the release tag names. Its `promote` job has no scope of
+  the `GITHUB_TOKEN`: with the key of the tenant's Promote App it mints a token for the GitOps
+  repository only, with `contents: write` only (`actions/create-github-app-token` v3.5.0,
+  pinned by commit), checks that repository out, and writes the version. Outputs `digest`,
+  `tag` and `commit`. Callers grant `contents: read` and `packages: read`.
+- **`gitops-promote`**, the composite action that writes
+  `apps/<image-name>/envs/<environment>/version.yml` in the checkout: the one line that names
+  the image becomes `<image>:vX.Y.Z@<digest>`, as one commit
+  `deploy(<environment>): <image-name> vX.Y.Z` by the App's bot that names who ran Promote
+  and the run, pushed to the checkout's branch. The version already there writes nothing; an
+  environment with no folder is refused; a push refused because another commit got there
+  first is rebased and pushed again, up to five times, with capped, jittered waits, and a
+  rebase that conflicts stops with nothing pushed. Its script, `promote.py`, is tested
+  against real git repositories.
+
+**Migrating**
+
+A caller of v5.2.0 changes only its tag. A product that deploys with Argo CD adds
+`promote.yml` (README, "Promoting a release to an environment"), and its repository gets the
+App's key as the secret `PROMOTE_APP_PRIVATE_KEY`. `service-promote` stays, deprecated and
+unchanged, for the ledger of compose.
+
+---
+
 ## v5.2.0
 
 **Changed**
