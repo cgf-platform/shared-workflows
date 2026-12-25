@@ -16,15 +16,16 @@ secret set.
 
 ## Usage
 
-CGF builds, checks, publishes and releases software one way, shared by every product: a
-golden path for each kind of product, each with the same three stages. A product calls
-its path as it is.
+CGF builds, checks, publishes, releases and promotes software one way, shared by every
+product: a golden path for each kind of product, each with the same four stages. A product
+calls its path as it is.
 
 | Stage | Trigger | JVM service (Gradle, Spring Boot) | Container app (`Dockerfile`) |
 | --- | --- | --- | --- |
 | Validate | pull request; weekly, for an app | `service-validate` | `app-validate` |
 | Publish | push to `main` | `service-publish` | `docker-publish` |
 | Release | a person, `X.Y.Z` | `image-release` | `image-release` |
+| Promote | a person, a version and an environment | `image-promote` | `image-promote` |
 
 Every generic check lives once, inside the path: the workflow audit (actionlint and
 zizmor) and the [scan for committed secrets](#scanning-for-committed-secrets) (gitleaks) in
@@ -60,7 +61,7 @@ fixed as a SHA.
 
 ### A JVM service
 
-Five caller workflows. Their first three are the path; the last two stand in for what the
+Six caller workflows. Their first four are the path; the last two stand in for what the
 free plan lacks on a private repository.
 
 `.github/workflows/validate.yml`, on every pull request, with no write scope:
@@ -135,6 +136,35 @@ jobs:
       publish-workflow: service-publish
 ```
 
+`.github/workflows/promote.yml`, run by hand by the person who deploys (see
+[Promoting a release to an environment](#promoting-a-release-to-an-environment)). The
+environments are those that the GitOps repository has a folder for:
+
+```yaml
+name: Promote
+
+on:
+  workflow_dispatch:
+    inputs:
+      version: { description: "Released version, 1.2.3 or v1.2.3", required: true }
+      environment: { description: "Environment", type: choice, options: [ prod ] }
+
+jobs:
+  promote:
+    permissions:
+      contents: read
+      packages: read
+    uses: cgf-platform/shared-workflows/.github/workflows/image-promote.yml@v5.2.0
+    with:
+      image-name: order-service
+      version: ${{ inputs.version }}
+      environment: ${{ inputs.environment }}
+      gitops-repository: cgf-studio/dineroo-gitops
+      app-client-id: ${{ vars.PROMOTE_APP_CLIENT_ID }}
+    secrets:
+      PROMOTE_APP_PRIVATE_KEY: ${{ secrets.PROMOTE_APP_PRIVATE_KEY }}
+```
+
 `.github/workflows/guard.yml` (see [Guarding `main`](#guarding-main-on-the-free-plan)):
 
 ```yaml
@@ -184,8 +214,8 @@ jobs:
 
 ### A container app
 
-The same five files. `guard.yml` and `registry-cleanup.yml` are the JVM service's, with
-the app's own `package-name`. The other three differ.
+The same six files. `guard.yml`, `registry-cleanup.yml` and `promote.yml` are the JVM
+service's, with the app's own `package-name` and `image-name`. The other three differ.
 
 `.github/workflows/validate.yml`, on every pull request and weekly, with no write scope:
 
@@ -546,6 +576,58 @@ gh release create vX.Y.Z path/to/sbom.spdx.json \
   --target <commit> --title vX.Y.Z --generate-notes
 ```
 
+### Promoting a release to an environment
+
+`image-promote` deploys a released version to one environment by writing it to the
+tenant's GitOps repository, which Argo CD syncs (`platform-gitops` ADR-018). It builds
+nothing and tags nothing. The caller is a manual workflow (`promote.yml`, above), run by
+the person who deploys.
+
+The `check` job, which writes nothing, checks the names, takes the version as `1.2.3` or as
+the tag `v1.2.3`, and refuses a version that is not a published GitHub Release of the
+calling repository: a candidate `main-<sha>` never is one. It then reads the digest that the
+release tag names in the registry. The `promote` job needs it, holds no scope of the
+`GITHUB_TOKEN`, and alone uses the key of the tenant's Promote App. It mints a token for the
+GitOps repository only, with `contents: write` only, which expires within the hour and is
+revoked when the job ends, checks that repository out with it, and writes
+`apps/<image-name>/envs/<environment>/version.yml` through the
+[`gitops-promote`](.github/actions/gitops-promote/) action. The one line of that file that
+names the image becomes `<image>:vX.Y.Z@<digest>`, and every other byte is kept. The commit,
+`deploy(<environment>): <image-name> vX.Y.Z`, is the App's bot's, and names who ran Promote
+and the run.
+
+- **Promoting the version already there writes nothing**, and the run succeeds.
+- **An environment with no folder for the service is refused**: a Promote never creates one.
+  It is opened by a change to the GitOps repository.
+- **The services of a tenant push to the same branch.** A push refused because another commit
+  got there first is rebased and tried again, up to five times, waiting longer each time. A
+  rebase that conflicts, because another commit changed the same file, stops with nothing
+  pushed. Any other refusal stops at once.
+- **Rollback** is a Promote of the earlier version.
+
+**The tenant's Promote App.** One per tenant, owned by the tenant's organisation and
+installed on its GitOps repository only, with the repository permission *Contents: read and
+write*, nothing else, and no webhook. Its private key is a repository secret,
+`PROMOTE_APP_PRIVATE_KEY`, of each calling repository: on GitHub's free plan a private
+repository reads no organisation secret. Its Client ID is not a secret; a repository
+variable, or the ID itself, will do. Whoever can push to a calling repository can use the
+key and write any folder of the GitOps repository: the lock is write access to the calling
+repositories. GitHub's workload federation, which mints the token without a key, is not
+used yet: it is in public preview, and an App takes at most 10 of its policies, one per
+calling repository.
+
+Inputs: `image-name` (required, a package name of one segment, which is also the service's
+folder `apps/<image-name>`), `version` (required, `1.2.3` or `v1.2.3`), `environment`
+(required, no default), `gitops-repository` (required, `owner/name`), `app-client-id`
+(required). Secret: `PROMOTE_APP_PRIVATE_KEY`. Outputs `digest`, `tag` and `commit` (the
+commit pushed to the GitOps repository, empty when nothing was written). Callers grant
+`contents: read` and `packages: read`, and nothing more; the workflow's own permissions are
+empty, and the `promote` job's too.
+
+Promotes of one environment of a repository run one at a time. A Promote that is running is
+never cancelled, but GitHub drops one that is still queued behind it when a newer one is
+started. A failed run can be re-run: it writes nothing that is already there.
+
 ## Deprecated: delivery by rebuilding
 
 Three workflows serve Dineroo's current delivery, which rebuilds an image for each version
@@ -560,7 +642,7 @@ that is new, or moves, uses the golden path above instead.
 | --- | --- |
 | `service-release` (build, scan, publish `vX.Y.Z`, GitHub Release) | `service-publish` on every push to `main`, then `image-release` |
 | `docker-release` (the same for a Dockerfile app) | `docker-publish`, then `image-release`; it also pushes with no scan, which retirement closes |
-| `service-promote` (writes the deploy ledger) | the cluster pulling the digest (Argo CD and its image updater); `image-release` cuts the version |
+| `service-promote` (writes the deploy ledger) | `image-promote`, which writes the version to the tenant's GitOps repository, which Argo CD syncs |
 
 The callers of these three are Dineroo's and keep the form they have in v4. The
 permissions, inputs and secrets each one needs are in the "Callers must grant" comment at
@@ -782,6 +864,7 @@ moving `v2` alias — a moving tag is `@master` with better manners.
     find-healthy-commit/      the newest commit of main that carries dev/healthy, or the one asked for
     validate-release-version/ strict semver check + "release must be new", env-only
     verify-signature/         exact-identity check of a digest's cosign signature and SBOM attestation; can write the SBOM
+    gitops-promote/           writes one version in a GitOps checkout, commits and pushes it, rebasing on a race
     workflow-audit/           actionlint + zizmor + gitleaks over the checkout, with the default zizmor policy
   workflows/
     service-validate.yml      PR build and workflow audit, no write scope
@@ -789,6 +872,7 @@ moving `v2` alias — a moving tag is `@master` with better manners.
     docker-publish.yml        the same publication for Dockerfile apps
     app-validate.yml          PR build, check and scan of a Dockerfile app's image, no push
     image-release.yml         manual: tag the digest that ran healthy as vX.Y.Z, verified, no rebuild
+    image-promote.yml         manual: write a released vX.Y.Z@digest to an environment of the GitOps repository
     main-guard.yml            every push to main: flag commits without a green, merged PR
     registry-cleanup.yml      scheduled: delete main-* images older than 30 days (dry run first)
     workflow-audit.yml        actionlint + zizmor over the caller's workflows and actions, and a secret scan

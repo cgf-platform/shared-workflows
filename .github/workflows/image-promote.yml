@@ -1,0 +1,257 @@
+name: image-promote
+
+# Promotes a released version of an image to one environment of the tenant's GitOps repository
+# (platform-gitops ADR-018). It writes apps/<image-name>/envs/<environment>/version.yml there, as
+# <image>:vX.Y.Z@<digest>, in one commit `deploy(<environment>): <image-name> vX.Y.Z` that names who
+# ran it, and Argo CD deploys what the folder says. It builds nothing and tags nothing.
+#
+# Two jobs. `check` holds read scopes only. It checks the names, takes the version as 1.2.3 or as
+# the tag v1.2.3, refuses a version that is not a published GitHub Release of the calling
+# repository (a candidate main-<sha> never is one), and reads the digest that the release tag names
+# in the registry. `promote` needs `check`, holds no scope of the GITHUB_TOKEN, and alone uses the
+# private key of the tenant's Promote App: it mints a token for the GitOps repository only, with
+# contents: write only, which expires within the hour and is revoked when the job ends; checks
+# that repository out with it; and writes, commits and pushes the version (gitops-promote). The
+# version already there writes nothing; an environment with no folder is refused, since a Promote
+# never creates one. No job checks out or runs the caller's code.
+#
+# The App is installed on the GitOps repository only. On GitHub Free a private repository reads no
+# organisation secret, so its key is a secret of each calling repository (ADR-018 §5). Whoever can
+# push to such a repository can use the key: the lock is write access to the calling repositories.
+#
+# Callers must grant exactly:
+#   permissions:
+#     contents: read    # the GitHub Release
+#     packages: read    # the digest that the release tag names
+# and pass PROMOTE_APP_PRIVATE_KEY explicitly, never `secrets: inherit`. The calling workflow is a
+# manual one (workflow_dispatch).
+
+on:
+  workflow_call:
+    inputs:
+      image-name:
+        description: >-
+          The image, ghcr.io/<owner>/<image-name>, as released; also the service's folder,
+          apps/<image-name>, in the GitOps repository
+        required: true
+        type: string
+      version:
+        description: The released version to promote, 1.2.3 or the tag v1.2.3
+        required: true
+        type: string
+      environment:
+        description: >-
+          The environment, whose folder apps/<image-name>/envs/<environment> must exist in the
+          GitOps repository. No default: an environment is always named.
+        required: true
+        type: string
+      gitops-repository:
+        description: owner/name of the tenant's GitOps repository, on which the Promote App is installed
+        required: true
+        type: string
+      app-client-id:
+        description: The Client ID of the tenant's Promote App. It is not a secret.
+        required: true
+        type: string
+    secrets:
+      PROMOTE_APP_PRIVATE_KEY:
+        description: The private key of the tenant's Promote App, which mints the token that writes.
+        required: true
+    outputs:
+      digest:
+        description: The digest promoted (sha256:...), the deployment identity
+        value: ${{ jobs.promote.outputs.digest }}
+      tag:
+        description: The tag promoted, vMAJOR.MINOR.PATCH
+        value: ${{ jobs.promote.outputs.tag }}
+      commit:
+        description: The commit pushed to the GitOps repository, or empty when the environment already ran that version
+        value: ${{ jobs.promote.outputs.commit }}
+
+# One Promote of an environment at a time per repository. A Promote is never cancelled half-way,
+# and GitHub drops a queued one when a newer one arrives. Promotes of other repositories to the
+# same GitOps repository can still meet there: gitops-promote rebases and pushes again.
+concurrency:
+  group: image-promote-${{ github.repository }}-${{ inputs.environment }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  # Nothing here writes. Everything `promote` relies on is read here, and the job fails closed.
+  check:
+    name: Check ${{ inputs.image-name }} ${{ inputs.version }} for ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read    # the GitHub Release, and the commit its tag names
+      packages: read    # the digest that the release tag names
+    outputs:
+      image: ${{ steps.names.outputs.image }}
+      gitops-owner: ${{ steps.names.outputs.gitops-owner }}
+      gitops-name: ${{ steps.names.outputs.gitops-name }}
+      tag: ${{ steps.version.outputs.tag }}
+      commit: ${{ steps.release.outputs.commit }}
+      digest: ${{ steps.digest.outputs.digest }}
+    steps:
+      # The names reach a folder, a URL or the token's scope: each is checked before it is used.
+      # The image name is one segment of a container package name, since it is also a folder.
+      - name: Check the names
+        id: names
+        env:
+          IMAGE_NAME: ${{ inputs.image-name }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          GITOPS_REPOSITORY: ${{ inputs.gitops-repository }}
+          APP_CLIENT_ID: ${{ inputs.app-client-id }}
+        run: |
+          set -euo pipefail
+          refuse() { echo "::error title=Bad input::$1"; exit 1; }
+          name='^[a-z0-9]+([._-][a-z0-9]+)*$'
+          environment='^[a-z0-9]+(-[a-z0-9]+)*$'
+          repository='^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$'
+          client='^[A-Za-z0-9.]+$'
+          [[ "$IMAGE_NAME" =~ $name ]] || refuse "image-name '$IMAGE_NAME' is not one segment of a container package name: lowercase letters and digits, joined by '.', '_' or '-'."
+          [[ "$ENVIRONMENT" =~ $environment ]] || refuse "environment '$ENVIRONMENT' is not an environment's folder name: lowercase letters and digits, joined by '-'."
+          [[ "$GITOPS_REPOSITORY" =~ $repository && "${GITOPS_REPOSITORY#*/}" != "." && "${GITOPS_REPOSITORY#*/}" != ".." ]] \
+            || refuse "gitops-repository '$GITOPS_REPOSITORY' is not owner/name."
+          [[ "$APP_CLIENT_ID" =~ $client ]] || refuse "app-client-id '$APP_CLIENT_ID' is not a GitHub App's Client ID."
+          owner=$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
+          {
+            echo "image=ghcr.io/$owner/$IMAGE_NAME"
+            echo "gitops-owner=${GITOPS_REPOSITORY%%/*}"
+            echo "gitops-name=${GITOPS_REPOSITORY#*/}"
+          } >> "$GITHUB_OUTPUT"
+
+      # Strict MAJOR.MINOR.PATCH, with or without the v: a candidate main-<sha> stops here.
+      - name: Validate the version
+        id: version
+        uses: cgf-platform/shared-workflows/.github/actions/validate-release-version@v5.2.0
+        with:
+          version: ${{ inputs.version }}
+          prefix: allow
+          existing-release: ignore
+
+      # Only a published GitHub Release of the calling repository is promoted. The commit is the
+      # one its tag names, not the release's target, which may be a branch name.
+      - name: Read the release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          errors=$(mktemp)
+          trap 'rm -f "$errors"' EXIT
+          if ! release=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft 2> "$errors"); then
+            if grep -qx 'release not found' "$errors"; then
+              echo "::error title=Not a release::$TAG is not a release of $GITHUB_REPOSITORY. Only a released version is promoted, never a candidate (main-<sha>): run Release first."
+            else
+              echo "::error title=Releases unreadable::Cannot read the release $TAG of $GITHUB_REPOSITORY (GitHub said: $(tr '\n' ' ' < "$errors"))."
+            fi
+            exit 1
+          fi
+          if [ "$(jq -r --arg tag "$TAG" '.tagName == $tag and .isDraft == false' <<< "$release")" != "true" ]; then
+            echo "::error title=Not a release::$TAG of $GITHUB_REPOSITORY is not a published release (a draft, or GitHub answered for another tag)."
+            exit 1
+          fi
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha 2> "$errors") || commit=""
+          if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error title=No commit::The tag $TAG of $GITHUB_REPOSITORY names no commit (GitHub said: ${commit:-$(tr '\n' ' ' < "$errors")})."
+            exit 1
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      # The digest that the release tag names, read from the registry and from nowhere else: it is
+      # what is written. The registry's own words are in the error, so an outage is not read as a
+      # release with no image.
+      - name: Read the digest of the release tag
+        id: digest
+        env:
+          IMAGE: ${{ steps.names.outputs.image }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          registry_errors=$(mktemp)
+          trap 'rm -f "$registry_errors"' EXIT
+          digest=$(docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{json .Manifest}}' 2> "$registry_errors" \
+                   | jq -r '.digest // empty') || digest=""
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            said=$(tr '\n' ' ' < "$registry_errors")
+            echo "::error title=No image::$IMAGE:$TAG has no digest in the registry: the release has no image, or the registry could not be read (the registry said: ${said:-nothing})."
+            exit 1
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "Promoting $IMAGE:$TAG@$digest."
+
+  # The only job that writes, and the only one that sees the App's key. It runs only when `check`
+  # passed, writes what `check` read, and runs none of the caller's code.
+  promote:
+    name: Promote to ${{ inputs.environment }}
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: {}
+    outputs:
+      digest: ${{ needs.check.outputs.digest }}
+      tag: ${{ needs.check.outputs.tag }}
+      commit: ${{ steps.write.outputs.commit }}
+    steps:
+      # A token for the GitOps repository and contents: write, whatever else the App may hold. It
+      # expires within the hour, and the action revokes it when the job ends.
+      - name: Mint a token for the GitOps repository
+        id: token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ inputs.app-client-id }}
+          private-key: ${{ secrets.PROMOTE_APP_PRIVATE_KEY }}
+          owner: ${{ needs.check.outputs.gitops-owner }}
+          repositories: ${{ needs.check.outputs.gitops-name }}
+          permission-contents: write
+
+      # The commit is the App's bot's, as GitHub names an App's commits.
+      - name: Name the App's bot
+        id: bot
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          APP_SLUG: ${{ steps.token.outputs.app-slug }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$APP_SLUG" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]]; then
+            echo "::error title=Unexpected App::The App's slug '$APP_SLUG' is not of the form GitHub gives."
+            exit 1
+          fi
+          id=$(gh api "/users/${APP_SLUG}[bot]" --jq .id) || id=""
+          if [[ ! "$id" =~ ^[0-9]+$ ]]; then
+            echo "::error title=Unknown bot::GitHub gave no user ID for ${APP_SLUG}[bot] (it said: ${id:-nothing})."
+            exit 1
+          fi
+          echo "author=${APP_SLUG}[bot] <${id}+${APP_SLUG}[bot]@users.noreply.github.com>" >> "$GITHUB_OUTPUT"
+
+      # Deliberately persists the token: the next step pushes with it. The checkout lives only
+      # for this job and is never uploaded.
+      - name: Check out the GitOps repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1  # zizmor: ignore[artipacked]
+        with:
+          repository: ${{ inputs.gitops-repository }}
+          token: ${{ steps.token.outputs.token }}
+          path: gitops
+
+      - name: Write, commit and push the version
+        id: write
+        uses: cgf-platform/shared-workflows/.github/actions/gitops-promote@v5.2.0
+        with:
+          directory: ${{ github.workspace }}/gitops
+          image-name: ${{ inputs.image-name }}
+          environment: ${{ inputs.environment }}
+          image: ${{ needs.check.outputs.image }}
+          tag: ${{ needs.check.outputs.tag }}
+          digest: ${{ needs.check.outputs.digest }}
+          source: ${{ github.repository }}@${{ needs.check.outputs.commit }}
+          author: ${{ steps.bot.outputs.author }}
