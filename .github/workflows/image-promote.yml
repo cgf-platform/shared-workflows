@@ -130,7 +130,7 @@ jobs:
       # blank version takes the release tag the run started from; a run from a branch stops here.
       - name: Validate the version
         id: version
-        uses: cgf-platform/shared-workflows/.github/actions/validate-release-version@v5.5.1
+        uses: cgf-platform/shared-workflows/.github/actions/validate-release-version@v6.0.0
         with:
           version: ${{ inputs.version }}
           prefix: allow
@@ -251,7 +251,7 @@ jobs:
 
       - name: Write, commit and push the version
         id: write
-        uses: cgf-platform/shared-workflows/.github/actions/gitops-promote@v5.5.1
+        uses: cgf-platform/shared-workflows/.github/actions/gitops-promote@v6.0.0
         with:
           directory: ${{ github.workspace }}/gitops
           image-name: ${{ inputs.image-name }}
