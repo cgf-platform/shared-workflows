@@ -13,6 +13,10 @@ set -euo pipefail
 
 # Both forms of an internal ref: .github/actions/<name>@ and .github/workflows/<name>.yml@.
 SELF_REF='cgf-platform/shared-workflows/\.github/(actions/[a-z-]+|workflows/[a-z-]+\.yml)'
+# image-release verifies that a publish workflow of this release's major signed the image, through
+# the default `major` of verify-signature. It is a literal too: a major release that left it at the
+# previous major would refuse every image the new publish workflows sign (v6.0.0 did).
+VERIFY_SIGNATURE='.github/actions/verify-signature/action.yml'
 version="${1:-}"
 mode="${2:-}"
 
@@ -22,6 +26,14 @@ if [[ ! "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
 fi
 
 cd "$(dirname "$0")/.."
+major="${version#v}"
+major="${major%%.*}"
+# The `default:` of the `major` input: the first default line after `  major:`, before the next input.
+default_major() {
+  awk '/^  major:$/ { inside = 1; next }
+       inside && /^  [^ ]/ { exit }
+       inside && /^    default: / { gsub(/[^0-9]/, "", $2); print $2; exit }' "$VERIFY_SIGNATURE"
+}
 # Plain glob rather than mapfile: macOS ships bash 3.2, which has no mapfile.
 workflows=(.github/workflows/*.yml)
 
@@ -42,13 +54,20 @@ if [[ "$mode" == "--check" ]]; then
     echo "$stale" >&2
     exit 1
   fi
-  echo "All internal action and workflow references are at ${version}."
+  current_major=$(default_major)
+  if [[ "$current_major" != "$major" ]]; then
+    echo "${VERIFY_SIGNATURE} verifies signatures of major ${current_major:-<none>}, not of ${major}," >&2
+    echo "the major of ${version}: image-release would refuse the images that ${version} signs." >&2
+    exit 1
+  fi
+  echo "All internal action and workflow references are at ${version}, and signatures are verified at major ${major}."
   exit 0
 fi
 
 for wf in "${workflows[@]}"; do
   perl -pi -e "s{(${SELF_REF})\@\S+}{\$1\@${version}}g" "$wf"
 done
+perl -0pi -e "s{(\n  major:\n(?:    .*\n)*?    default: \")[0-9]+(\")}{\${1}${major}\${2}}" "$VERIFY_SIGNATURE"
 
 # Prove the rewrite landed everywhere before creating anything permanent.
 "$0" "$version" --check
@@ -56,7 +75,7 @@ done
 if git diff --quiet; then
   echo "No reference changes; working tree already at ${version}."
 else
-  git add "${workflows[@]}"
+  git add "${workflows[@]}" "$VERIFY_SIGNATURE"
   git commit -m "chore(release): point internal refs at ${version}"
 fi
 
