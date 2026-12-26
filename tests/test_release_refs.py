@@ -8,7 +8,11 @@ workflow silently loads older code. What is pinned here is:
 - `--check` accepts refs all at the version, and rejects one stale ref, naming it, when
   it is a workflow ref as when it is an action ref;
 - a release rewrites both kinds, commits the rewrite and tags the version;
-- the ref check in ci.yml sees a workflow ref that differs from the others.
+- the ref check in ci.yml sees a workflow ref that differs from the others;
+- the default `major` of the verify-signature action is the major of the version: a release
+  rewrites it, `--check` refuses a tree where it differs, and the repository's own tree holds
+  it. v6.0.0 shipped with the default still at 5, so image-release refused every image that
+  the v6 publish workflows had signed.
 The tests run the real script, on a copy of the real workflows in a temporary directory
 (the script works from its parent's parent); a release test gets a throwaway git repo.
 The repo's own git state is never touched.
@@ -31,6 +35,10 @@ from yaml_helpers import REPO_ROOT, read
 
 VERSION = "v9.9.9"
 STALE_VERSION = "v9.9.8"
+STALE_MAJOR = "8"
+VERIFY_SIGNATURE = ".github/actions/verify-signature/action.yml"
+# The `default:` of the `major` input, whatever lines sit between them.
+DEFAULT_MAJOR = re.compile(r'(?m)^  major:\n(?:    .*\n)*?    default: "(?P<major>[0-9]+)"$')
 
 # Wider than what the script matches, on purpose: any ref into this repo's `.github`.
 # The script has to cover everything this finds.
@@ -50,8 +58,20 @@ RELEASE_COMMIT_AUTHOR = {
 }
 
 
-def write_release_tree(root: Path, version: str) -> None:
-    """The release script and a copy of the workflows, every internal ref at `version`."""
+def major_of(version: str) -> str:
+    return version[1:].split(".")[0]
+
+
+def default_major(root: Path) -> str:
+    match = DEFAULT_MAJOR.search((root / VERIFY_SIGNATURE).read_text(encoding="utf-8"))
+    if match is None:
+        raise AssertionError(f"{VERIFY_SIGNATURE} declares no default major")
+    return match["major"]
+
+
+def write_release_tree(root: Path, version: str, major: str | None = None) -> None:
+    """The release script, a copy of the workflows with every internal ref at `version`, and
+    the verify-signature action with its default major at `major` (the version's by default)."""
     (root / "scripts").mkdir()
     shutil.copy(REPO_ROOT / "scripts/release.sh", root / "scripts")
     workflows = root / ".github/workflows"
@@ -61,6 +81,14 @@ def write_release_tree(root: Path, version: str) -> None:
         (workflows / source.name).write_text(
             ANY_INTERNAL_REF.sub(rf"\1@{version}", text), encoding="utf-8"
         )
+    action = root / VERIFY_SIGNATURE
+    action.parent.mkdir(parents=True)
+    source = (REPO_ROOT / VERIFY_SIGNATURE).read_text(encoding="utf-8")
+    rewritten, count = DEFAULT_MAJOR.subn(
+        lambda m: m[0][: m.start("major") - m.start()] + (major or major_of(version)) + '"', source
+    )
+    assert count == 1, f"{VERIFY_SIGNATURE} declares no default major"
+    action.write_text(rewritten, encoding="utf-8")
 
 
 def release_environment(root: Path) -> dict[str, str]:
@@ -185,6 +213,34 @@ class ReleaseRefsTest(unittest.TestCase):
         git(self.root, env, "add", "--all")
         git(self.root, env, "commit", "--quiet", "--message", "fixture")
         return run_release(self.root, VERSION, env=env), env
+
+    def test_check_rejects_a_default_major_that_is_not_the_versions_and_says_so(self) -> None:
+        write_release_tree(self.root, VERSION, major=STALE_MAJOR)
+
+        result = run_release(self.root, VERSION, "--check")
+
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn(VERIFY_SIGNATURE, result.stderr)
+        self.assertIn(f"major {STALE_MAJOR}", result.stderr)
+        self.assertIn(major_of(VERSION), result.stderr)
+
+    def test_a_release_rewrites_the_default_major_to_the_versions(self) -> None:
+        env = release_environment(self.root)
+        write_release_tree(self.root, STALE_VERSION, major=STALE_MAJOR)
+        git(self.root, env, "init", "--quiet")
+        git(self.root, env, "add", "--all")
+        git(self.root, env, "commit", "--quiet", "--message", "fixture")
+
+        result = run_release(self.root, VERSION, env=env)
+
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(major_of(VERSION), default_major(self.root))
+        self.assertEqual("", git(self.root, env, "status", "--porcelain"))
+
+    def test_the_repositorys_default_major_is_the_major_of_its_internal_refs(self) -> None:
+        (version,) = internal_ref_versions(REPO_ROOT)
+
+        self.assertEqual(major_of(version), default_major(REPO_ROOT))
 
     def test_release_script_rewrites_workflow_refs(self) -> None:
         result, env = self.release_in_a_fresh_repository()

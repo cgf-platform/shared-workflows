@@ -21,9 +21,11 @@ inputs:
     description: The platform workflow that published it, `service-publish` or `docker-publish`
     required: true
   major:
-    description: The major version of the platform workflows that signed it
+    description: >-
+      The major version of the platform workflows that signed it. The default is the major of
+      this release, which scripts/release.sh writes: image-release relies on it.
     required: false
-    default: "5"
+    default: "6"
   branch:
     description: >-
       The repository's default branch, which the publication ran on: `main` or `master`.

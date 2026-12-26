@@ -11,6 +11,27 @@ existing green build. **PATCH** — a fix restoring intended behaviour.
 
 ---
 
+## v6.0.1
+
+**Fixed**
+- **`image-release` refused every image that the v6 publish workflows signed.** It verifies the
+  signature through the `verify-signature` action, whose default `major` was still `5`: the
+  identity it required was `service-publish.yml@refs/tags/v5.*`, while v6.0.0 signs as
+  `@refs/tags/v6.0.0`. The default is now `6`. Found by event-stream-service's first Release on
+  v6.0.0 (2026-12-26), which stopped at "no matching CertificateIdentity"; nothing was tagged
+  or released.
+- **`scripts/release.sh` now writes that default**, as the major of the version it releases, and
+  `--check` refuses to tag a tree where it differs. A test holds the repository's own tree to
+  it, so a major release cannot leave it behind again.
+
+**After upgrading:** a Release verifies images signed by the v6 publish workflows only. An image
+that `main` names and that a v5 workflow published must be published again under v6 first: any
+push to the default branch does it.
+
+A caller changes only its tag. No input, secret or permission changes.
+
+---
+
 ## v6.0.0
 
 Two lessons of dineroo-website's pilot on v5.5.1 (2026-12-25): a release went out as `v2.1.1`

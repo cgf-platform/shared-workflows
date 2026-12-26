@@ -418,7 +418,10 @@ class ActionTest(unittest.TestCase):
         for required in ("image", "repository", "publish-workflow"):
             self.assertIs(True, inputs[required]["required"])
             self.assertNotIn("default", inputs[required])
-        self.assertEqual("5", str(inputs["major"]["default"]))
+        # Which major: the one of the release, pinned by test_release_refs, since a literal here
+        # would only repeat it (and once held the 5 that v6.0.0 shipped by mistake).
+        self.assertRegex(str(inputs["major"]["default"]), r"^[0-9]+$")
+        self.assertIs(False, inputs["major"]["required"])
         self.assertIs(False, inputs["branch"]["required"])
         self.assertEqual("main", inputs["branch"]["default"])
         self.assertIs(False, inputs["sbom-output"]["required"])
