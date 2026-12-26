@@ -49,7 +49,7 @@ jobs:
       issues: write         # open the issue, create the label if missing
     steps:
       - name: Classify the commits
-        uses: cgf-platform/shared-workflows/.github/actions/main-guard@v6.0.0
+        uses: cgf-platform/shared-workflows/.github/actions/main-guard@v6.0.1
         with:
           sha: ${{ inputs.sha }}
           github-token: ${{ secrets.GITHUB_TOKEN }}

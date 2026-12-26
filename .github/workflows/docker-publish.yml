@@ -109,7 +109,7 @@ jobs:
       contents: read
     steps:
       - name: Refuse to publish from anything but the default branch
-        uses: cgf-platform/shared-workflows/.github/actions/default-branch@v6.0.0
+        uses: cgf-platform/shared-workflows/.github/actions/default-branch@v6.0.1
         with:
           github-token: ${{ github.token }}
 
@@ -162,7 +162,7 @@ jobs:
 
       - name: Record image facts
         if: ${{ !cancelled() }}
-        uses: cgf-platform/shared-workflows/.github/actions/image-facts@v6.0.0
+        uses: cgf-platform/shared-workflows/.github/actions/image-facts@v6.0.1
         with:
           image-ref: ${{ env.IMAGE }}:${{ env.TAG }}
 
@@ -172,7 +172,7 @@ jobs:
       - name: Run the image check
         id: image-check
         if: ${{ inputs.image-check != '' }}
-        uses: cgf-platform/shared-workflows/.github/actions/image-check@v6.0.0
+        uses: cgf-platform/shared-workflows/.github/actions/image-check@v6.0.1
         with:
           script: ${{ inputs.image-check }}
           image-ref: ${{ env.IMAGE }}:${{ env.TAG }}
@@ -230,7 +230,7 @@ jobs:
           if-no-files-found: error
 
       - name: Gate on vulnerabilities
-        uses: cgf-platform/shared-workflows/.github/actions/vulnerability-gate@v6.0.0
+        uses: cgf-platform/shared-workflows/.github/actions/vulnerability-gate@v6.0.1
         with:
           sarif-file: ${{ steps.scan.outputs.sarif }}
           severity-cutoff: ${{ inputs.severity-cutoff }}
@@ -407,7 +407,7 @@ jobs:
       # is, and the job still succeeds. Any error, from the registry or from GitHub, fails it.
       - name: Decide whether the main alias moves
         id: main-decision
-        uses: cgf-platform/shared-workflows/.github/actions/main-alias@v6.0.0
+        uses: cgf-platform/shared-workflows/.github/actions/main-alias@v6.0.1
         with:
           image: ${{ env.IMAGE }}
           github-token: ${{ github.token }}

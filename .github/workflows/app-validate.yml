@@ -275,7 +275,7 @@ jobs:
       - name: Run the image check
         id: image-check
         if: ${{ inputs.image-check != '' }}
-        uses: cgf-platform/shared-workflows/.github/actions/image-check@v6.0.0
+        uses: cgf-platform/shared-workflows/.github/actions/image-check@v6.0.1
         with:
           script: ${{ inputs.image-check }}
           image-ref: ${{ env.IMAGE }}:${{ env.TAG }}
@@ -293,7 +293,7 @@ jobs:
       # No `if:`: the gate fails when the scan left no report, so a skipped or empty scan
       # cannot let an image through.
       - name: Gate on vulnerabilities
-        uses: cgf-platform/shared-workflows/.github/actions/vulnerability-gate@v6.0.0
+        uses: cgf-platform/shared-workflows/.github/actions/vulnerability-gate@v6.0.1
         with:
           sarif-file: ${{ steps.scan.outputs.sarif }}
           severity-cutoff: ${{ inputs.severity-cutoff }}
@@ -304,7 +304,7 @@ jobs:
   workflow-audit:
     permissions:
       contents: read
-    uses: cgf-platform/shared-workflows/.github/workflows/workflow-audit.yml@v6.0.0
+    uses: cgf-platform/shared-workflows/.github/workflows/workflow-audit.yml@v6.0.1
     with:
       zizmor-config: ${{ inputs.zizmor-config }}
       secret-scan: ${{ inputs.secret-scan }}
