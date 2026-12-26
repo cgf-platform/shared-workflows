@@ -106,8 +106,13 @@ class ShapeTest(unittest.TestCase):
         for name, spec in inputs.items():
             with self.subTest(name):
                 self.assertEqual("string", spec["type"])
-                self.assertIs(True, spec["required"])
-                self.assertNotIn("default", spec)
+        for name in ("image-name", "environment", "gitops-repository", "app-client-id"):
+            with self.subTest(name):
+                self.assertIs(True, inputs[name]["required"])
+                self.assertNotIn("default", inputs[name])
+        # Blank when the run starts from the release tag picked in "Use workflow from".
+        self.assertIs(False, inputs["version"]["required"])
+        self.assertEqual("", inputs["version"]["default"])
         self.assertEqual(
             {
                 "digest": "${{ jobs.promote.outputs.digest }}",
@@ -242,8 +247,17 @@ class OrderTest(unittest.TestCase):
 
         self.assertTrue(uses(version).startswith("cgf-platform/shared-workflows/.github/actions/validate-release-version@"))
         self.assertEqual(
-            {"version": "${{ inputs.version }}", "prefix": "allow", "existing-release": "ignore"}, version["with"]
+            {
+                "version": "${{ inputs.version }}",
+                "prefix": "allow",
+                "existing-release": "ignore",
+                "fallback-ref": "${{ github.ref }}",
+            },
+            version["with"],
         )
+
+    def test_the_check_names_the_tag_when_no_version_is_typed(self) -> None:
+        self.assertIn("${{ inputs.version || github.ref_name }}", job(CHECK)["name"])
 
     def test_the_token_then_the_bot_then_the_checkout_then_the_write(self) -> None:
         checkout = next(i for i, s in enumerate(steps(PROMOTE)) if uses(s).startswith("actions/checkout@"))

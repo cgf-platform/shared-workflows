@@ -1,12 +1,13 @@
 name: Validate release version
 description: >-
   Checks a human-supplied version is strict MAJOR.MINOR.PATCH and, optionally, that no
-  GitHub Release exists for it yet. Exposes the bare version and its v-tag. The version
+  GitHub Release exists for it yet and that it is above every published release, or takes it
+  from the release tag the run started from. Exposes the bare version and its v-tag. The version
   reaches the checker through the environment, never through shell interpolation.
 
 inputs:
   version:
-    description: Version as supplied by the caller
+    description: Version as supplied by the caller; may be blank when fallback-ref is given
     required: true
   prefix:
     description: >-
@@ -20,8 +21,23 @@ inputs:
       `ignore` skips the lookup (promotion needs the release to exist).
     required: false
     default: forbid
+  order:
+    description: >-
+      `any` takes any new version; `ascending` refuses one that is not above every published
+      release of the repository, compared as numbers (release flows: a release is never numbered
+      below an older one).
+    required: false
+    default: any
+  fallback-ref:
+    description: >-
+      The ref the run started from (github.ref). When the version is blank, a release tag
+      refs/tags/vX.Y.Z is taken as the version, and any other ref is refused (promote flows
+      started from the tag picked in "Use workflow from"). Blank: no fallback.
+    required: false
+    default: ""
   github-token:
-    description: Token for the existing-release lookup; unused when existing-release is `ignore`
+    description: >-
+      Token for the release lookups; unused when existing-release is `ignore` and order is `any`
     required: false
     default: ""
 
@@ -43,6 +59,8 @@ runs:
         VERSION: ${{ inputs.version }}
         VERSION_PREFIX: ${{ inputs.prefix }}
         EXISTING_RELEASE: ${{ inputs.existing-release }}
+        ORDER: ${{ inputs.order }}
+        FALLBACK_REF: ${{ inputs.fallback-ref }}
         GH_TOKEN: ${{ inputs.github-token }}
         GITHUB_REPOSITORY: ${{ github.repository }}
       run: python3 "${{ github.action_path }}/release_version.py"

@@ -155,7 +155,7 @@ name: Promote
 on:
   workflow_dispatch:
     inputs:
-      version: { description: "Released version, 1.2.3 or v1.2.3", required: true }
+      version: { description: "Released version, 1.2.3 or v1.2.3. Blank: the tag picked in \"Use workflow from\"", required: false }
       environment: { description: "Environment", type: choice, options: [ prod ] }
 
 jobs:
@@ -551,6 +551,9 @@ names no commit, or one outside those 100, is refused. It then reads the digest 
 `ghcr.io/<owner>/<image-name>:main-<sha>`, and refuses the version if `refs/tags/vX.Y.Z`
 or the registry tag `vX.Y.Z` exists or the version has a GitHub Release: a tag is never
 moved, and the `release` job asks again right before the copy, for a tag created since.
+It also refuses a version that is not above every published release, compared as numbers
+(`2.10.0` is above `2.9.0`; tags that are not `vX.Y.Z` are left out): a number never says
+older than the code it releases. A repository with no release yet takes any version.
 It then verifies the digest's signature and SBOM attestation against the exact identity of
 the platform publish workflow for the calling repository (the `verify-signature` action;
 the repository is never an input), scans the digest again against today's vulnerability
@@ -601,7 +604,11 @@ the person who deploys.
 The `check` job, which writes nothing, checks the names, takes the version as `1.2.3` or as
 the tag `v1.2.3`, and refuses a version that is not a published GitHub Release of the
 calling repository: a candidate `main-<sha>` never is one. It then reads the digest that the
-release tag names in the registry. The `promote` job needs it, holds no scope of the
+release tag names in the registry. Left blank, the version is the release tag the run
+started from, picked in "Use workflow from" (the Tags tab); a blank version from a branch is
+refused. That run uses the workflow file as it was at that tag, so a tag cut before the
+repository had this Promote does not offer it: run from the default branch and type the
+version instead. The `promote` job needs it, holds no scope of the
 `GITHUB_TOKEN`, and alone uses the key of the tenant's Promote App. It mints a token for the
 GitOps repository only, with `contents: write` only, which expires within the hour and is
 revoked when the job ends, checks that repository out with it, and writes

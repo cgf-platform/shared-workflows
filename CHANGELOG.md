@@ -11,6 +11,40 @@ existing green build. **PATCH** — a fix restoring intended behaviour.
 
 ---
 
+## v6.0.0
+
+Two lessons of dineroo-website's pilot on v5.5.1 (2026-12-25): a release went out as `v2.1.1`
+after `v2.2.0`, from newer code, and *Promote to k3s* could not be run from the release tag the
+way compose's *Promote* always could.
+
+**Breaking — why this is MAJOR**
+- **`image-release` refuses a version that is not above every published release** of the
+  calling repository, compared as numbers (`2.10.0` is above `2.9.0`); tags that are not
+  `vX.Y.Z` are left out, and a repository with no release takes any version. A release that
+  passed on v5, a lower number cut after a higher one, now fails with `Version not newer`
+  and names the highest release. No input or permission changes: the gate is tightened, so
+  the release is MAJOR (see *Versioning*). In this fleet only a mistyped number is refused,
+  as every product has one line of versions; a fix for an older line would now need a
+  version above the newest.
+- If GitHub cannot list the releases, the release is refused with what GitHub said: an
+  outage is never read as "no release yet".
+
+**Added**
+- **`image-promote` takes the release tag the run started from when `version` is blank.**
+  `version` becomes optional (default blank). Started from a tag picked in "Use workflow
+  from", with no version typed, it promotes that tag; a typed version still wins; a blank
+  version from a branch is refused with `No version`, saying how to pick one. A caller makes
+  its own `version` input optional to use it (README, *Promote*); a caller that keeps it
+  required is unaffected.
+- **`validate-release-version` has two optional inputs:** `order` (`any`, the default, or
+  `ascending`) and `fallback-ref` (blank, the default, or the run's `github.ref`). Their
+  defaults keep its other callers as they were.
+
+**Upgrading from v5:** move every `@v5.x.y` reference to `@v6.0.0`. Nothing else is needed.
+To promote from a tag, make the caller's `version` input of *Promote to k3s* not required.
+
+---
+
 ## v5.5.1
 
 The first publication of a JVM service on v5.5.0 (mock-server, 2026-12-25) failed at the

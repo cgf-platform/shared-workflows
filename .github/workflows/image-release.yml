@@ -16,10 +16,11 @@ name: image-release
 #
 # Two jobs. `check` holds no write scope. It finds the commit, reads the digest of its
 # main-<sha> image, refuses a version that already exists (the git tag or the registry tag:
-# a tag is never moved), verifies the digest's signature and SBOM attestation against the
-# exact identity of the platform publish workflow, for the calling repository and the
-# publish-workflow input (the verify-signature action's policy; never a pattern), scans the
-# digest again against today's vulnerability database and gates on the result. `release`
+# a tag is never moved) or that is not above every published release, verifies the digest's
+# signature and SBOM attestation against the exact identity of the platform publish workflow,
+# for the calling repository and the publish-workflow input (the verify-signature action's
+# policy; never a pattern), scans the digest again against today's vulnerability database and
+# gates on the result. `release`
 # needs `check`, and only it holds the write scopes: it copies the tag registry-side, then
 # cuts the GitHub Release at the chosen commit with the verified SBOM attached. No job
 # checks out or runs the caller's code; the one thing read from the caller's repository is
@@ -152,6 +153,8 @@ jobs:
         with:
           version: ${{ inputs.version }}
           github-token: ${{ github.token }}
+          # Above every published release, so a number never says older than the code is.
+          order: ascending
 
       - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
