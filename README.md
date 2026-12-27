@@ -383,17 +383,18 @@ does every later one: `main` must be repaired by hand. Point it at the digest of
 `docker buildx imagetools create --prefer-index=false --tag <image>:main <image>@<digest>`.
 
 To check a digest, call the `verify-signature` action with the digest, the repository that
-published it (`cgf-dsi/<name>` or `cgf-studio/<name>`), the publish workflow
-(`service-publish` or `docker-publish`) and the major (default `5`). It accepts only the
-platform publish workflow at a release tag of that major, for that repository, on a push
-to its default branch (`branch`, `main` unless given; `image-release` passes the one it
-read), issued by GitHub's OIDC provider: an exact identity, not "any workflow of the
-organisation", which would let any workflow sign an image that passes. This is why the
-publish workflows must be called by release tag (see [Usage](#usage)). The policy is
-`.github/actions/verify-signature/policy.py`, with its tests, so that no product writes its
-own. The caller logs in to `ghcr.io` first; the action takes no credential. With the
-optional `sbom-output` (a path), it also writes the SPDX document of the verified
-attestation there: the SBOM of the digest that was checked, not a file fetched beside it.
+published it (`cgf-dsi/<name>`, `cgf-studio/<name>` or `cgf-platform/<name>`), the publish
+workflow (`service-publish` or `docker-publish`) and the major (default `6`, this
+release's). It accepts only the platform publish workflow at a release tag of that major,
+for that repository, on a push to its default branch (`branch`, `main` unless given;
+`image-release` passes the one it read), issued by GitHub's OIDC provider: an exact
+identity, not "any workflow of the organisation", which would let any workflow sign an image
+that passes. This is why the publish workflows must be called by release tag (see
+[Usage](#usage)). The policy is `.github/actions/verify-signature/policy.py`, with its
+tests, so that no product writes its own. The caller logs in to `ghcr.io` first; the action
+takes no credential. With the optional `sbom-output` (a path), it also writes the SPDX
+document of the verified attestation there: the SBOM of the digest that was checked, not a
+file fetched beside it.
 
 "Re-run failed jobs" works on a failed publication, a signing failure included: the push
 job downloads the artifacts by the IDs the build job reported, which hold for the whole

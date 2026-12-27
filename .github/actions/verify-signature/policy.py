@@ -50,7 +50,7 @@ SIGNED_TRIGGER = "push"
 BRANCH = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*(?:/[A-Za-z0-9_][A-Za-z0-9._-]*)*")
 
 # A repository of the organisations that publish images, exactly one level, no wildcard.
-REPOSITORY = re.compile(r"(?:cgf-dsi|cgf-studio)/[A-Za-z0-9._-]+")
+REPOSITORY = re.compile(r"(?:cgf-dsi|cgf-studio|cgf-platform)/[A-Za-z0-9._-]+")
 # registry[:port]/path@sha256:<64 hex digits>. No tag, which can be moved to another image
 # and which cosign ignores beside a digest; and it cannot start with `-`, so it cannot be
 # read as a flag by cosign.
@@ -65,10 +65,11 @@ def verify_args(image: str, repository: str, publish_workflow: str, major: int, 
 
     `image` is not one of them: it is checked here, and the caller passes it last. The same
     flags serve `cosign verify-attestation`. Raises ValueError, naming the input, when
-    `image` is not `name@sha256:<digest>`, `repository` is not `cgf-dsi/<name>` or
-    `cgf-studio/<name>`, `publish_workflow` is not `service-publish` or `docker-publish`,
-    `major` is not a whole number of a major whose publish workflows sign, or `branch`, the
-    repository's default branch, is not a plain branch name.
+    `image` is not `name@sha256:<digest>`, `repository` is not `cgf-dsi/<name>`,
+    `cgf-studio/<name>` or `cgf-platform/<name>`, `publish_workflow` is not
+    `service-publish` or `docker-publish`, `major` is not a whole number of a major whose
+    publish workflows sign, or `branch`, the repository's default branch, is not a plain
+    branch name.
     """
     if not isinstance(image, str) or not IMAGE.fullmatch(image):
         raise ValueError(
@@ -77,7 +78,7 @@ def verify_args(image: str, repository: str, publish_workflow: str, major: int, 
         )
     if not isinstance(repository, str) or not REPOSITORY.fullmatch(repository):
         raise ValueError(
-            f"repository {repository!r} is not cgf-dsi/<name> or cgf-studio/<name>: "
+            f"repository {repository!r} is not cgf-dsi/<name>, cgf-studio/<name> or cgf-platform/<name>: "
             "one repository, with no wildcard"
         )
     if publish_workflow not in PUBLISH_WORKFLOWS:

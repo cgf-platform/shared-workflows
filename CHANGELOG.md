@@ -11,6 +11,18 @@ existing green build. **PATCH** — a fix restoring intended behaviour.
 
 ---
 
+## v6.1.0
+
+**Added**
+- **`image-release` and `verify-signature` accept the repositories of `cgf-platform`**, as they do
+  those of `cgf-dsi` and `cgf-studio`. The platform publishes images too, `keycloak-platform`
+  first, and its Release would have been refused. The identity stays exact: a signature is still
+  checked against the one repository that released the image.
+
+A caller changes only its tag. No input, secret or permission changes.
+
+---
+
 ## v6.0.1
 
 **Fixed**
