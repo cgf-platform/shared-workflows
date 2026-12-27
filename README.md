@@ -383,10 +383,10 @@ does every later one: `main` must be repaired by hand. Point it at the digest of
 `docker buildx imagetools create --prefer-index=false --tag <image>:main <image>@<digest>`.
 
 To check a digest, call the `verify-signature` action with the digest, the repository that
-published it (`cgf-dsi/<name>`, `cgf-studio/<name>` or `cgf-platform/keycloak-platform`),
-the publish workflow (`service-publish` or `docker-publish`) and the major (default `6`,
-this release's). It accepts only the platform publish workflow at a release tag of that
-major, for that repository, on a push to its default branch (`branch`, `main` unless given;
+published it (`cgf-dsi/<name>`, `cgf-studio/<name>` or `cgf-platform/<name>`), the publish
+workflow (`service-publish` or `docker-publish`) and the major (default `6`, this
+release's). It accepts only the platform publish workflow at a release tag of that major,
+for that repository, on a push to its default branch (`branch`, `main` unless given;
 `image-release` passes the one it read), issued by GitHub's OIDC provider: an exact
 identity, not "any workflow of the organisation", which would let any workflow sign an image
 that passes. This is why the publish workflows must be called by release tag (see
