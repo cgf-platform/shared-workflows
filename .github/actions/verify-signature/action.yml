@@ -15,7 +15,7 @@ inputs:
     description: The image to verify by digest, `ghcr.io/<owner>/<name>@sha256:<64 hex digits>`; never a tag
     required: true
   repository:
-    description: The repository whose publication signed the image, `cgf-dsi/<name>` or `cgf-studio/<name>`
+    description: The repository whose publication signed the image, `cgf-dsi/<name>`, `cgf-studio/<name>` or `cgf-platform/keycloak-platform`
     required: true
   publish-workflow:
     description: The platform workflow that published it, `service-publish` or `docker-publish`

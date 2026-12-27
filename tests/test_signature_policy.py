@@ -8,7 +8,8 @@ passes. What is pinned here:
   workflow at a release tag of the major, as one anchored regular expression; the issuer, the
   calling repository, the ref and the trigger are exact values, and nothing else;
 - the policy refuses what could widen that identity: an image that is not a digest, a
-  repository that is not `cgf-dsi/<name>` or `cgf-studio/<name>` (wildcards included), a
+  repository that is not `cgf-dsi/<name>`, `cgf-studio/<name>` or the platform's one image
+  repository, `cgf-platform/keycloak-platform` (wildcards included), a
   workflow that does not publish, a major whose publish workflows do not sign;
 - the action runs `cosign verify` and `cosign verify-attestation --type spdxjson` with those
   flags, each flag its own argument, and a refused input stops it before cosign runs; what
@@ -169,7 +170,7 @@ class PolicyTest(unittest.TestCase):
                     args(branch=branch)
 
     def test_the_repository_follows_the_image_that_is_verified(self) -> None:
-        for repository in ("cgf-dsi/batio-api", "cgf-studio/some.app_2", "cgf-dsi/a-b"):
+        for repository in ("cgf-dsi/batio-api", "cgf-studio/some.app_2", "cgf-dsi/a-b", "cgf-platform/keycloak-platform"):
             with self.subTest(repository):
                 found = flags_of(args(repository=repository))
 
@@ -222,6 +223,8 @@ class PolicyTest(unittest.TestCase):
             "a nested path": "cgf-dsi/a/b",
             "another organisation": "other-org/batio-api",
             "the platform organisation": "cgf-platform/shared-workflows",
+            "a name that only starts like the platform's one": "cgf-platform/keycloak-platform-evil",
+            "the platform's one name in another case": "cgf-platform/Keycloak-platform",
             "an organisation that only starts like one": "cgf-dsi-evil/batio-api",
             "a space": "cgf-dsi/batio api",
             "a trailing newline": "cgf-dsi/batio-api\n",
