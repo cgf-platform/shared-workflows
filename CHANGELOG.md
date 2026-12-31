@@ -11,6 +11,15 @@ existing green build. **PATCH** — a fix restoring intended behaviour.
 
 ---
 
+## v6.2.0
+
+**Added**
+- **`image-promote` takes `healthy-in`**, the environment in which a version must have been healthy
+  before it goes to another: `staging` for a Promote to prod. The proof is the status that staging's
+  Argo CD gives the commit of the GitOps repository (`gitops-healthy`). Blank by default, so nothing
+  changes for a caller that does not ask. A caller that does needs *Commit statuses: read* on its
+  tenant's Promote App.
+
 ## v6.1.0
 
 **Added**

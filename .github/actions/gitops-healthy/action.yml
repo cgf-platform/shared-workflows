@@ -1,0 +1,51 @@
+name: GitOps healthy
+description: >-
+  Refuses a version that was never seen healthy in the environment before the one it is promoted to:
+  a commit of the GitOps repository must have named its digest for that environment, and have the
+  status `<environment>/healthy/<service>`, which the environment's Argo CD gives. A version that the
+  target environment already had passes: going back never waits. It reads, and writes nothing.
+
+inputs:
+  directory:
+    description: The checkout of the GitOps repository, with its whole history
+    required: true
+  repository:
+    description: <owner>/<name> of the GitOps repository
+    required: true
+  image-name:
+    description: The service, whose folder is apps/<image-name>
+    required: true
+  environment:
+    description: The environment that the version is promoted to
+    required: true
+  healthy-in:
+    description: The environment where it must have been healthy
+    required: true
+  tag:
+    description: The released tag, vX.Y.Z
+    required: true
+  digest:
+    description: The digest that the tag names, sha256:...
+    required: true
+  token:
+    description: A token that reads the commit statuses of the GitOps repository
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Check that the version was healthy
+      shell: bash
+      env:
+        GITOPS_DIR: ${{ inputs.directory }}
+        GITOPS_REPOSITORY: ${{ inputs.repository }}
+        IMAGE_NAME: ${{ inputs.image-name }}
+        ENVIRONMENT: ${{ inputs.environment }}
+        HEALTHY_IN: ${{ inputs.healthy-in }}
+        TAG: ${{ inputs.tag }}
+        DIGEST: ${{ inputs.digest }}
+        GH_TOKEN: ${{ inputs.token }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        python3 -I "$ACTION_PATH/healthy.py"

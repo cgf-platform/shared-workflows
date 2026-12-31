@@ -16,6 +16,10 @@ name: image-promote
 # version already there writes nothing; an environment with no folder is refused, since a Promote
 # never creates one. No job checks out or runs the caller's code.
 #
+# With `healthy-in`, the version must first have been healthy in that environment: `promote` then also
+# reads the commit statuses that its Argo CD gives (gitops-healthy), and the App needs the permission
+# Commit statuses: read. Going back to a version that the environment already had never waits.
+#
 # The App is installed on the GitOps repository only. On GitHub Free a private repository reads no
 # organisation secret, so its key is a secret of each calling repository (ADR-018 §5). Whoever can
 # push to such a repository can use the key: the lock is write access to the calling repositories.
@@ -49,6 +53,13 @@ on:
           GitOps repository. No default: an environment is always named.
         required: true
         type: string
+      healthy-in:
+        description: >-
+          The environment in which the version must have been healthy, staging for a Promote to prod.
+          Blank: no such check.
+        required: false
+        type: string
+        default: ""
       gitops-repository:
         description: owner/name of the tenant's GitOps repository, on which the Promote App is installed
         required: true
@@ -209,7 +220,8 @@ jobs:
       tag: ${{ needs.check.outputs.tag }}
       commit: ${{ steps.write.outputs.commit }}
     steps:
-      # A token for the GitOps repository and contents: write, whatever else the App may hold. It
+      # A token for the GitOps repository and contents: write, whatever else the App may hold; and
+      # the statuses, to read, only when there is a health to check: blank asks for nothing. It
       # expires within the hour, and the action revokes it when the job ends.
       - name: Mint a token for the GitOps repository
         id: token
@@ -220,6 +232,7 @@ jobs:
           owner: ${{ needs.check.outputs.gitops-owner }}
           repositories: ${{ needs.check.outputs.gitops-name }}
           permission-contents: write
+          permission-statuses: ${{ inputs.healthy-in != '' && 'read' || '' }}
 
       # The commit is the App's bot's, as GitHub names an App's commits.
       - name: Name the App's bot
@@ -248,6 +261,22 @@ jobs:
           repository: ${{ inputs.gitops-repository }}
           token: ${{ steps.token.outputs.token }}
           path: gitops
+          # The whole history when it says where the version ran; the last commit is enough to write.
+          fetch-depth: ${{ inputs.healthy-in != '' && '0' || '1' }}
+
+      - name: Check that the version was healthy in ${{ inputs.healthy-in || 'no other environment' }}
+        id: healthy
+        if: inputs.healthy-in != ''
+        uses: cgf-platform/shared-workflows/.github/actions/gitops-healthy@v6.1.0
+        with:
+          directory: ${{ github.workspace }}/gitops
+          repository: ${{ inputs.gitops-repository }}
+          image-name: ${{ inputs.image-name }}
+          environment: ${{ inputs.environment }}
+          healthy-in: ${{ inputs.healthy-in }}
+          tag: ${{ needs.check.outputs.tag }}
+          digest: ${{ needs.check.outputs.digest }}
+          token: ${{ steps.token.outputs.token }}
 
       - name: Write, commit and push the version
         id: write

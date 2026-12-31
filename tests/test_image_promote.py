@@ -102,7 +102,7 @@ class ShapeTest(unittest.TestCase):
     def test_the_inputs_and_outputs(self) -> None:
         inputs = call()["inputs"]
 
-        self.assertEqual({"image-name", "version", "environment", "gitops-repository", "app-client-id"}, set(inputs))
+        self.assertEqual({"image-name", "version", "environment", "healthy-in", "gitops-repository", "app-client-id"}, set(inputs))
         for name, spec in inputs.items():
             with self.subTest(name):
                 self.assertEqual("string", spec["type"])
@@ -113,6 +113,9 @@ class ShapeTest(unittest.TestCase):
         # Blank when the run starts from the release tag picked in "Use workflow from".
         self.assertIs(False, inputs["version"]["required"])
         self.assertEqual("", inputs["version"]["default"])
+        # Blank by default: a caller that does not name an environment keeps what it had.
+        self.assertIs(False, inputs["healthy-in"]["required"])
+        self.assertEqual("", inputs["healthy-in"]["default"])
         self.assertEqual(
             {
                 "digest": "${{ jobs.promote.outputs.digest }}",
@@ -167,7 +170,7 @@ class ShapeTest(unittest.TestCase):
         self.assertTrue(uses(token).startswith(TOKEN_ACTION))
         self.assertEqual(f"${{{{ secrets.{SECRET} }}}}", token["with"]["private-key"])
 
-    def test_the_token_is_for_the_gitops_repository_and_contents_write_only(self) -> None:
+    def test_the_token_is_for_the_gitops_repository_contents_write_and_the_statuses_only_when_they_are_read(self) -> None:
         inputs = step(PROMOTE, "token")["with"]
 
         self.assertEqual(
@@ -177,6 +180,7 @@ class ShapeTest(unittest.TestCase):
                 "owner": "${{ needs.check.outputs.gitops-owner }}",
                 "repositories": "${{ needs.check.outputs.gitops-name }}",
                 "permission-contents": "write",
+                "permission-statuses": "${{ inputs.healthy-in != '' && 'read' || '' }}",
             },
             inputs,
         )
@@ -259,10 +263,34 @@ class OrderTest(unittest.TestCase):
     def test_the_check_names_the_tag_when_no_version_is_typed(self) -> None:
         self.assertIn("${{ inputs.version || github.ref_name }}", job(CHECK)["name"])
 
-    def test_the_token_then_the_bot_then_the_checkout_then_the_write(self) -> None:
+    def test_the_health_is_checked_before_the_write_and_only_when_an_environment_is_named(self) -> None:
+        proof = step(PROMOTE, "healthy")
+        checkout = next(s for s in steps(PROMOTE) if uses(s).startswith("actions/checkout@"))
+
+        self.assertEqual("inputs.healthy-in != ''", proof["if"])
+        self.assertTrue(uses(proof).startswith("cgf-platform/shared-workflows/.github/actions/gitops-healthy@"))
+        self.assertEqual(
+            {
+                "directory": "${{ github.workspace }}/gitops",
+                "repository": "${{ inputs.gitops-repository }}",
+                "image-name": "${{ inputs.image-name }}",
+                "environment": "${{ inputs.environment }}",
+                "healthy-in": "${{ inputs.healthy-in }}",
+                "tag": "${{ needs.check.outputs.tag }}",
+                "digest": "${{ needs.check.outputs.digest }}",
+                "token": "${{ steps.token.outputs.token }}",
+            },
+            proof["with"],
+        )
+        self.assertEqual("${{ inputs.healthy-in != '' && '0' || '1' }}", checkout["with"]["fetch-depth"])
+
+    def test_the_token_then_the_bot_then_the_checkout_then_the_health_then_the_write(self) -> None:
         checkout = next(i for i, s in enumerate(steps(PROMOTE)) if uses(s).startswith("actions/checkout@"))
 
-        self.assertEqual([0, 1, 2, 3], [position(PROMOTE, "token"), position(PROMOTE, "bot"), checkout, position(PROMOTE, "write")])
+        self.assertEqual(
+            [0, 1, 2, 3, 4],
+            [position(PROMOTE, "token"), position(PROMOTE, "bot"), checkout, position(PROMOTE, "healthy"), position(PROMOTE, "write")],
+        )
 
     def test_what_is_written_is_what_check_read(self) -> None:
         write = step(PROMOTE, "write")
