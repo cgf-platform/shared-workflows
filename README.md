@@ -627,10 +627,17 @@ and the run.
   rebase that conflicts, because another commit changed the same file, stops with nothing
   pushed. Any other refusal stops at once.
 - **Rollback** is a Promote of the earlier version.
+- **With `healthy-in`, the version must have been healthy in that environment first**: a commit of the
+  GitOps repository named its digest there, and has the status `<healthy-in>/healthy/<image-name>`,
+  which that environment's Argo CD gives. The [`gitops-healthy`](.github/actions/gitops-healthy/)
+  action reads it. A version that the target environment already had passes: going back never waits.
+  A Promote with a choice of environments asks it for prod only:
+  `healthy-in: ${{ inputs.environment == 'prod' && 'staging' || '' }}`.
 
 **The tenant's Promote App.** One per tenant, owned by the tenant's organisation and
 installed on its GitOps repository only, with the repository permission *Contents: read and
-write*, nothing else, and no webhook. Its private key is a repository secret,
+write*, plus *Commit statuses: read* for callers that give `healthy-in`, nothing else, and no
+webhook. Its private key is a repository secret,
 `PROMOTE_APP_PRIVATE_KEY`, of each calling repository: on GitHub's free plan a private
 repository reads no organisation secret. Its Client ID is not a secret; a repository
 variable, or the ID itself, will do. Whoever can push to a calling repository can use the
@@ -641,7 +648,7 @@ calling repository.
 
 Inputs: `image-name` (required, a package name of one segment, which is also the service's
 folder `apps/<image-name>`), `version` (required, `1.2.3` or `v1.2.3`), `environment`
-(required, no default), `gitops-repository` (required, `owner/name`), `app-client-id`
+(required, no default), `healthy-in` (optional, an environment), `gitops-repository` (required, `owner/name`), `app-client-id`
 (required). Secret: `PROMOTE_APP_PRIVATE_KEY`. Outputs `digest`, `tag` and `commit` (the
 commit pushed to the GitOps repository, empty when nothing was written). Callers grant
 `contents: read` and `packages: read`, and nothing more; the workflow's own permissions are
@@ -889,6 +896,7 @@ moving `v2` alias — a moving tag is `@master` with better manners.
     validate-release-version/ strict semver check + "release must be new", env-only
     verify-signature/         exact-identity check of a digest's cosign signature and SBOM attestation; can write the SBOM
     gitops-promote/           writes one version in a GitOps checkout, commits and pushes it, rebasing on a race
+    gitops-healthy/           refuses a version that was never healthy in the environment before
     workflow-audit/           actionlint + zizmor + gitleaks over the checkout, with the default zizmor policy
   workflows/
     service-validate.yml      PR build and workflow audit, no write scope
