@@ -35,9 +35,16 @@ inputs:
       started from the tag picked in "Use workflow from"). Blank: no fallback.
     required: false
     default: ""
+  default-branch:
+    description: >-
+      The default branch of the repository. When the version is blank and fallback-ref is that
+      branch, the highest published release is taken as the version. Blank: refused as any branch.
+    required: false
+    default: ""
   github-token:
     description: >-
-      Token for the release lookups; unused when existing-release is `ignore` and order is `any`
+      Token for the release lookups; unused when existing-release is `ignore` and order is `any`,
+      unless default-branch is given
     required: false
     default: ""
 
@@ -61,6 +68,7 @@ runs:
         EXISTING_RELEASE: ${{ inputs.existing-release }}
         ORDER: ${{ inputs.order }}
         FALLBACK_REF: ${{ inputs.fallback-ref }}
+        DEFAULT_BRANCH: ${{ inputs.default-branch }}
         GH_TOKEN: ${{ inputs.github-token }}
         GITHUB_REPOSITORY: ${{ github.repository }}
       run: python3 "${{ github.action_path }}/release_version.py"

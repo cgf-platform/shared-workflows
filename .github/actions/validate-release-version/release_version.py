@@ -8,12 +8,16 @@ above every published one.
 Inputs (environment):
   VERSION            the raw version the caller supplied; may be empty when FALLBACK_REF is set
   FALLBACK_REF       the ref the run started from (github.ref). When VERSION is empty, a release
-                     tag refs/tags/<tag> is taken as the version; any other ref is refused
+                     tag refs/tags/<tag> is taken as the version; any other ref is refused, but for
+                     the DEFAULT_BRANCH
+  DEFAULT_BRANCH     the repository's default branch; may be empty. When VERSION is empty and the run
+                     started from it, the highest published release is taken as the version
   VERSION_PREFIX     forbid | allow   whether a leading "v" is accepted
   EXISTING_RELEASE   forbid | ignore  whether an existing release for the tag fails
   ORDER              any | ascending  whether the version must be above every published release
   GITHUB_REPOSITORY  owner/repo, used for the existing-release lookup
-  GH_TOKEN           token for `gh` (needed when EXISTING_RELEASE=forbid or ORDER=ascending)
+  GH_TOKEN           token for `gh` (needed when EXISTING_RELEASE=forbid or ORDER=ascending,
+                     and for the release that DEFAULT_BRANCH stands for)
   GITHUB_OUTPUT      file receiving the `version` and `tag` outputs
 """
 
@@ -109,7 +113,19 @@ def main() -> int:
         return fail("Bad configuration", f"ORDER must be one of {ORDER_MODES}, got '{order_mode}'.")
 
     fallback_ref = os.environ.get("FALLBACK_REF", "")
-    if raw == "" and fallback_ref:
+    default_branch = os.environ.get("DEFAULT_BRANCH", "")
+    if raw == "" and default_branch and fallback_ref == f"refs/heads/{default_branch}":
+        repository = os.environ["GITHUB_REPOSITORY"]
+        try:
+            highest = highest_release(published_tags(repository))
+        except RuntimeError as error:
+            return fail("Cannot list releases", f"No version was given and the releases could not be listed: {error}")
+        if highest is None:
+            return fail("No release", f"No version was given and {repository} has no published release vX.Y.Z.")
+        print(f"::notice title=Version::No version was given: taking the highest release, {highest}.")
+        raw = highest
+        prefix_mode = "allow"
+    elif raw == "" and fallback_ref:
         if not fallback_ref.startswith(TAG_REF_PREFIX):
             return fail(
                 "No version",

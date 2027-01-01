@@ -6,7 +6,7 @@ name: image-promote
 # ran it, and Argo CD deploys what the folder says. It builds nothing and tags nothing.
 #
 # Two jobs. `check` holds read scopes only. It checks the names, takes the version as 1.2.3 or as
-# the tag v1.2.3 (left blank, the release tag the run started from, as compose's Promote did),
+# the tag v1.2.3, or picks it when it is left blank (see below),
 # refuses a version that is not a published GitHub Release of the calling
 # repository (a candidate main-<sha> never is one), and reads the digest that the release tag names
 # in the registry. `promote` needs `check`, holds no scope of the GITHUB_TOKEN, and alone uses the
@@ -15,6 +15,11 @@ name: image-promote
 # that repository out with it; and writes, commits and pushes the version (gitops-promote). The
 # version already there writes nothing; an environment with no folder is refused, since a Promote
 # never creates one. No job checks out or runs the caller's code.
+#
+# A blank version, when the run started from a release tag, is that tag. When it started from the
+# default branch, it is what `healthy-in` runs now, staging for a Promote to prod, or else the highest
+# release of the calling repository. From any other ref it is refused. To read what `healthy-in` runs,
+# and only then, `check` uses the App's key too, for a token that reads the GitOps repository.
 #
 # With `healthy-in`, the version must first have been healthy in that environment: `promote` then also
 # reads the commit statuses that its Argo CD gives (gitops-healthy), and the App needs the permission
@@ -43,7 +48,8 @@ on:
       version:
         description: >-
           The released version to promote, 1.2.3 or the tag v1.2.3. Blank: the release tag the
-          run started from, picked in "Use workflow from"; a run from a branch is then refused.
+          run started from, picked in "Use workflow from"; from the default branch, what healthy-in
+          runs now, or else the highest release; from another branch, refused.
         required: false
         type: string
         default: ""
@@ -116,6 +122,7 @@ jobs:
         env:
           IMAGE_NAME: ${{ inputs.image-name }}
           ENVIRONMENT: ${{ inputs.environment }}
+          HEALTHY_IN: ${{ inputs.healthy-in }}
           GITOPS_REPOSITORY: ${{ inputs.gitops-repository }}
           APP_CLIENT_ID: ${{ inputs.app-client-id }}
         run: |
@@ -127,6 +134,7 @@ jobs:
           client='^[A-Za-z0-9.]+$'
           [[ "$IMAGE_NAME" =~ $name ]] || refuse "image-name '$IMAGE_NAME' is not one segment of a container package name: lowercase letters and digits, joined by '.', '_' or '-'."
           [[ "$ENVIRONMENT" =~ $environment ]] || refuse "environment '$ENVIRONMENT' is not an environment's folder name: lowercase letters and digits, joined by '-'."
+          [[ -z "$HEALTHY_IN" || "$HEALTHY_IN" =~ $environment ]] || refuse "healthy-in '$HEALTHY_IN' is not an environment's folder name: lowercase letters and digits, joined by '-'."
           [[ "$GITOPS_REPOSITORY" =~ $repository && "${GITOPS_REPOSITORY#*/}" != "." && "${GITOPS_REPOSITORY#*/}" != ".." ]] \
             || refuse "gitops-repository '$GITOPS_REPOSITORY' is not owner/name."
           [[ "$APP_CLIENT_ID" =~ $client ]] || refuse "app-client-id '$APP_CLIENT_ID' is not a GitHub App's Client ID."
@@ -137,16 +145,61 @@ jobs:
             echo "gitops-name=${GITOPS_REPOSITORY#*/}"
           } >> "$GITHUB_OUTPUT"
 
+      # No version typed on the default branch, and an environment that comes before: the version is
+      # the one that environment has now. This token only reads, and is revoked when the job ends.
+      - name: Mint a token that reads the GitOps repository
+        id: before-token
+        if: >-
+          inputs.version == '' && inputs.healthy-in != '' &&
+          github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ inputs.app-client-id }}
+          private-key: ${{ secrets.PROMOTE_APP_PRIVATE_KEY }}
+          owner: ${{ steps.names.outputs.gitops-owner }}
+          repositories: ${{ steps.names.outputs.gitops-name }}
+          permission-contents: read
+
+      - name: Read the version that ${{ inputs.healthy-in || 'no other environment' }} has
+        id: before
+        if: steps.before-token.outputs.token != ''
+        env:
+          GH_TOKEN: ${{ steps.before-token.outputs.token }}
+          GITOPS_REPOSITORY: ${{ inputs.gitops-repository }}
+          IMAGE: ${{ steps.names.outputs.image }}
+          IMAGE_NAME: ${{ inputs.image-name }}
+          HEALTHY_IN: ${{ inputs.healthy-in }}
+        run: |
+          set -euo pipefail
+          errors=$(mktemp)
+          trap 'rm -f "$errors"' EXIT
+          file="apps/$IMAGE_NAME/envs/$HEALTHY_IN/version.yml"
+          if ! content=$(gh api -H 'Accept: application/vnd.github.raw' "repos/$GITOPS_REPOSITORY/contents/$file" 2> "$errors"); then
+            echo "::error title=$HEALTHY_IN unreadable::No version was given, and $file of $GITOPS_REPOSITORY cannot be read (GitHub said: $(tr '\n' ' ' < "$errors"))."
+            exit 1
+          fi
+          # The one line `image: <image>:vX.Y.Z@<digest>`, quoted or not: what Promote writes there.
+          tag=$(sed -nE "s#^ *(- +)?image: *[\"']?${IMAGE//./\\.}:(v[0-9]+\.[0-9]+\.[0-9]+)@sha256:[0-9a-f]{64}[\"']? *\$#\2#p" <<< "$content")
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error title=No version in $HEALTHY_IN::No version was given, and $file of $GITOPS_REPOSITORY does not name one release of $IMAGE. Promote a version to $HEALTHY_IN first."
+            exit 1
+          fi
+          echo "::notice title=Version::No version was given: $HEALTHY_IN has $tag, which is the one promoted."
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
       # Strict MAJOR.MINOR.PATCH, with or without the v: a candidate main-<sha> stops here. A
-      # blank version takes the release tag the run started from; a run from a branch stops here.
+      # version still blank is the release tag the run started from, or the highest release when it
+      # started from the default branch; a run from another branch stops here.
       - name: Validate the version
         id: version
         uses: cgf-platform/shared-workflows/.github/actions/validate-release-version@v6.2.0
         with:
-          version: ${{ inputs.version }}
+          version: ${{ inputs.version || steps.before.outputs.tag }}
           prefix: allow
           existing-release: ignore
           fallback-ref: ${{ github.ref }}
+          default-branch: ${{ github.event.repository.default_branch }}
+          github-token: ${{ github.token }}
 
       # Only a published GitHub Release of the calling repository is promoted. The commit is the
       # one its tag names, not the release's target, which may be a branch name.
@@ -207,7 +260,7 @@ jobs:
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           echo "Promoting $IMAGE:$TAG@$digest."
 
-  # The only job that writes, and the only one that sees the App's key. It runs only when `check`
+  # The only job that writes, and the only one whose token can. It runs only when `check`
   # passed, writes what `check` read, and runs none of the caller's code.
   promote:
     name: Promote to ${{ inputs.environment }}

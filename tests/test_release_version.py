@@ -214,14 +214,14 @@ class AscendingOrderTest(unittest.TestCase):
         self.assertIn("ORDER", stdout)
 
 
-def promote(version: str | None, ref: str | None) -> dict[str, str]:
+def promote(version: str | None, ref: str | None, **extra: str) -> dict[str, str]:
     """The environment of image-promote's check: the version typed, and the ref the run started from."""
     env = {"VERSION_PREFIX": "allow", "EXISTING_RELEASE": "ignore"}
     if version is not None:
         env["VERSION"] = version
     if ref is not None:
         env["FALLBACK_REF"] = ref
-    return env
+    return {**env, **extra}
 
 
 class VersionFromTheTagTest(unittest.TestCase):
@@ -269,6 +269,59 @@ class VersionFromTheTagTest(unittest.TestCase):
 
                 self.assertEqual(code, 1)
                 self.assertIn("::error title=Bad version::", stdout)
+
+
+class VersionFromTheDefaultBranchTest(unittest.TestCase):
+    """DEFAULT_BRANCH: a Promote started from it, with no version typed, takes the highest release."""
+
+    def test_a_run_from_the_default_branch_with_no_version_takes_the_highest_release_and_says_so(self):
+        for branch in ("main", "master"):
+            with self.subTest(branch):
+                code, stdout, outputs = run_main(
+                    promote("", f"refs/heads/{branch}", DEFAULT_BRANCH=branch),
+                    published=["v2.9.0", "v2.10.0", "nightly", "v1.0.0"],
+                )
+
+                self.assertEqual(code, 0)
+                self.assertEqual(outputs, {"version": "2.10.0", "tag": "v2.10.0"})
+                self.assertIn("::notice", stdout)
+                self.assertIn("v2.10.0", stdout)
+
+    def test_another_branch_is_refused_as_before(self):
+        for ref in ("refs/heads/feature", "refs/heads/feature/main", "refs/pull/3/merge"):
+            with self.subTest(ref):
+                code, stdout, outputs = run_main(promote("", ref, DEFAULT_BRANCH="main"), published=["v1.0.0"])
+
+                self.assertEqual(code, 1)
+                self.assertIn("::error title=No version::", stdout)
+                self.assertEqual(outputs, {})
+
+    def test_a_typed_version_or_a_tag_wins_and_nothing_is_listed(self):
+        for version, ref in (("2.2.0", "refs/heads/main"), ("", "refs/tags/v2.2.0")):
+            with self.subTest(version=version, ref=ref):
+                code, _, outputs = run_main(
+                    promote(version, ref, DEFAULT_BRANCH="main"), published=RuntimeError("must not be listed")
+                )
+
+                self.assertEqual(code, 0)
+                self.assertEqual(outputs, {"version": "2.2.0", "tag": "v2.2.0"})
+
+    def test_a_repository_without_a_release_is_refused(self):
+        code, stdout, outputs = run_main(promote("", "refs/heads/main", DEFAULT_BRANCH="main"), published=["nightly"])
+
+        self.assertEqual(code, 1)
+        self.assertIn("::error title=No release::", stdout)
+        self.assertEqual(outputs, {})
+
+    def test_a_listing_that_fails_is_refused_with_what_github_said(self):
+        code, stdout, outputs = run_main(
+            promote("", "refs/heads/main", DEFAULT_BRANCH="main"), published=RuntimeError("HTTP 502: Bad Gateway")
+        )
+
+        self.assertEqual(code, 1)
+        self.assertIn("::error title=Cannot list releases::", stdout)
+        self.assertIn("HTTP 502", stdout)
+        self.assertEqual(outputs, {})
 
 
 class PublishedTagsTest(unittest.TestCase):
