@@ -192,7 +192,7 @@ jobs:
       # started from the default branch; a run from another branch stops here.
       - name: Validate the version
         id: version
-        uses: cgf-platform/shared-workflows/.github/actions/validate-release-version@v6.2.0
+        uses: cgf-platform/shared-workflows/.github/actions/validate-release-version@v6.3.0
         with:
           version: ${{ inputs.version || steps.before.outputs.tag }}
           prefix: allow
@@ -320,7 +320,7 @@ jobs:
       - name: Check that the version was healthy in ${{ inputs.healthy-in || 'no other environment' }}
         id: healthy
         if: inputs.healthy-in != ''
-        uses: cgf-platform/shared-workflows/.github/actions/gitops-healthy@v6.2.0
+        uses: cgf-platform/shared-workflows/.github/actions/gitops-healthy@v6.3.0
         with:
           directory: ${{ github.workspace }}/gitops
           repository: ${{ inputs.gitops-repository }}
@@ -333,7 +333,7 @@ jobs:
 
       - name: Write, commit and push the version
         id: write
-        uses: cgf-platform/shared-workflows/.github/actions/gitops-promote@v6.2.0
+        uses: cgf-platform/shared-workflows/.github/actions/gitops-promote@v6.3.0
         with:
           directory: ${{ github.workspace }}/gitops
           image-name: ${{ inputs.image-name }}
