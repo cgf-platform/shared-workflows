@@ -4,7 +4,7 @@
 has two jobs. `check` holds read scopes only: it checks the names, refuses a version that is not
 a GitHub Release of the calling repository (a candidate `main-<sha>` never is one), and reads the
 digest that the release tag names. `promote` needs `check`, holds no scope of the GITHUB_TOKEN,
-and alone uses the private key of the tenant's Promote App: it mints a token for the GitOps
+and alone writes with the private key of the tenant's Promote App: it mints a token for the GitOps
 repository only, with `contents: write` only, checks that repository out with it, and writes,
 commits and pushes the version through the gitops-promote action. What is pinned here, on the
 parsed workflow and by running its scripts with `gh` and `docker` faked, is:
@@ -12,8 +12,9 @@ parsed workflow and by running its scripts with `gh` and `docker` faked, is:
   permissions, `check` read-only, `promote` without any GITHUB_TOKEN scope, one Promote of an
   environment at a time per repository and none cancelled, no code of the caller anywhere, the
   only checkout the GitOps repository's, third-party actions pinned by commit;
-- the key reaches the token step only, and the token it mints is bound to the GitOps repository
-  and to `contents: write`, and revoked when the job ends;
+- the key reaches the two token steps only, and each token is bound to the GitOps repository: the
+  one of `promote` writes, the one of `check` only reads, and only when no version was typed and
+  the version is the one of the environment before; each is revoked when its job ends;
 - the order: the names and the version are checked before the registry is read, and what is
   written is what `check` read: the digest of the release tag, the tag, the commit it was
   released from;
@@ -163,12 +164,26 @@ class ShapeTest(unittest.TestCase):
         self.assertEqual("${{ steps.token.outputs.token }}", checkout["with"]["token"])
         self.assertEqual("gitops", checkout["with"]["path"])
 
-    def test_the_key_reaches_the_token_step_and_nothing_else(self) -> None:
-        self.assertEqual(1, read_text(NAME).count(f"secrets.{SECRET}"))
+    def test_the_key_reaches_the_two_token_steps_and_nothing_else(self) -> None:
+        self.assertEqual(2, read_text(NAME).count(f"secrets.{SECRET}"))
         self.assertNotIn("secrets.GITHUB_TOKEN", read_text(NAME))
-        token = step(PROMOTE, "token")
-        self.assertTrue(uses(token).startswith(TOKEN_ACTION))
-        self.assertEqual(f"${{{{ secrets.{SECRET} }}}}", token["with"]["private-key"])
+        for token in (step(CHECK, "before-token"), step(PROMOTE, "token")):
+            with self.subTest(token["name"]):
+                self.assertTrue(uses(token).startswith(TOKEN_ACTION))
+                self.assertEqual(f"${{{{ secrets.{SECRET} }}}}", token["with"]["private-key"])
+        self.assertEqual(uses(step(PROMOTE, "token")), uses(step(CHECK, "before-token")))
+
+    def test_the_token_of_check_only_reads_the_gitops_repository(self) -> None:
+        self.assertEqual(
+            {
+                "client-id": "${{ inputs.app-client-id }}",
+                "private-key": f"${{{{ secrets.{SECRET} }}}}",
+                "owner": "${{ steps.names.outputs.gitops-owner }}",
+                "repositories": "${{ steps.names.outputs.gitops-name }}",
+                "permission-contents": "read",
+            },
+            step(CHECK, "before-token")["with"],
+        )
 
     def test_the_token_is_for_the_gitops_repository_contents_write_and_the_statuses_only_when_they_are_read(self) -> None:
         inputs = step(PROMOTE, "token")["with"]
@@ -252,13 +267,25 @@ class OrderTest(unittest.TestCase):
         self.assertTrue(uses(version).startswith("cgf-platform/shared-workflows/.github/actions/validate-release-version@"))
         self.assertEqual(
             {
-                "version": "${{ inputs.version }}",
+                "version": "${{ inputs.version || steps.before.outputs.tag }}",
                 "prefix": "allow",
                 "existing-release": "ignore",
                 "fallback-ref": "${{ github.ref }}",
+                "default-branch": "${{ github.event.repository.default_branch }}",
+                "github-token": "${{ github.token }}",
             },
             version["with"],
         )
+
+    def test_the_version_of_the_environment_before_is_read_only_when_none_is_typed_on_the_default_branch(self) -> None:
+        asked = (
+            "inputs.version == '' && inputs.healthy-in != '' && "
+            "github.ref == format('refs/heads/{0}', github.event.repository.default_branch)"
+        )
+        self.assertEqual(asked, " ".join(step(CHECK, "before-token")["if"].split()))
+        self.assertEqual("steps.before-token.outputs.token != ''", step(CHECK, "before")["if"])
+        order = [position(CHECK, name) for name in ("names", "before-token", "before", "version")]
+        self.assertEqual(sorted(order), order)
 
     def test_the_check_names_the_tag_when_no_version_is_typed(self) -> None:
         self.assertIn("${{ inputs.version || github.ref_name }}", job(CHECK)["name"])
@@ -371,6 +398,7 @@ class ScriptTest(unittest.TestCase):
     NAMES = {
         "IMAGE_NAME": "order-service",
         "ENVIRONMENT": "prod",
+        "HEALTHY_IN": "staging",
         "GITOPS_REPOSITORY": "cgf-studio/dineroo-gitops",
         "APP_CLIENT_ID": "Iv23liExample0client",
     }
@@ -387,6 +415,7 @@ class ScriptTest(unittest.TestCase):
         bad = {
             "IMAGE_NAME": ["", "team/order-service", "../order-service", "Order-Service", "order-service\nx"],
             "ENVIRONMENT": ["", "Prod", "../prod", "prod/x", "prod\nx"],
+            "HEALTHY_IN": ["Staging", "../staging", "staging/x", "staging\nx"],
             "GITOPS_REPOSITORY": [
                 "", "dineroo-gitops", "cgf-studio/dineroo-gitops/x", "../x/y", "cgf-studio/a b", "cgf-studio/..", "cgf-studio/.",
             ],
@@ -400,6 +429,59 @@ class ScriptTest(unittest.TestCase):
                     self.assertNotEqual(0, done.returncode)
                     self.assertIn("::error title=Bad input::", done.stdout)
                     self.assertEqual({}, outputs)
+
+    def test_no_environment_before_is_a_good_name(self) -> None:
+        done, _, _ = self.run_step(CHECK, "names", env={**self.NAMES, "HEALTHY_IN": ""})
+
+        self.assertEqual(0, done.returncode, done.stdout + done.stderr)
+
+    # -- the version of the environment before -------------------------------------------------
+
+    def read_before(self, gh: str) -> tuple[subprocess.CompletedProcess, dict[str, list[str]], dict[str, str]]:
+        return self.run_step(
+            CHECK, "before", fakes={"gh": gh},
+            env={
+                "IMAGE": IMAGE, "IMAGE_NAME": "order-service", "HEALTHY_IN": "staging",
+                "GITOPS_REPOSITORY": "cgf-studio/dineroo-gitops", "GH_TOKEN": "not-printed",
+            },
+        )
+
+    def test_the_version_is_the_one_that_the_environment_before_names(self) -> None:
+        for quote in ("", '"', "'"):
+            with self.subTest(quote=quote):
+                done, calls, outputs = self.read_before(
+                    "cat <<'E'\n# The version.\nspec:\n  containers:\n    - name: order-service\n"
+                    f"      image: {quote}{IMAGE}:{TAG}@{DIGEST}{quote}\nE"
+                )
+
+                self.assertEqual(0, done.returncode, done.stdout + done.stderr)
+                self.assertEqual({"tag": TAG}, outputs)
+                self.assertIn(f"staging has {TAG}", done.stdout)
+                self.assertEqual(
+                    ["api -H Accept: application/vnd.github.raw repos/cgf-studio/dineroo-gitops/contents/"
+                     "apps/order-service/envs/staging/version.yml"],
+                    calls["gh"],
+                )
+
+    def test_an_environment_before_that_names_no_released_version_is_refused(self) -> None:
+        other = IMAGE.replace("order", "user")
+        for lines in ("", f"image: {IMAGE}:main-5e5975d@{DIGEST}", f"image: {IMAGE}:{TAG}", f"image: {other}:{TAG}@{DIGEST}",
+                      f"# image: {IMAGE}:{TAG}@{DIGEST}",
+                      f"image: {IMAGE}:{TAG}@{DIGEST}\nimage: {IMAGE}:v4.5.0@{DIGEST}"):
+            with self.subTest(lines):
+                done, _, outputs = self.read_before(f"cat <<'E'\n{lines}\nE")
+
+                self.assertNotEqual(0, done.returncode)
+                self.assertIn("::error title=No version in staging::", done.stdout)
+                self.assertEqual({}, outputs)
+
+    def test_an_environment_before_that_cannot_be_read_is_refused_with_what_github_said(self) -> None:
+        done, _, outputs = self.read_before("echo 'gh: Not Found (HTTP 404)' >&2; exit 1")
+
+        self.assertNotEqual(0, done.returncode)
+        self.assertIn("::error title=staging unreadable::", done.stdout)
+        self.assertIn("HTTP 404", done.stdout)
+        self.assertEqual({}, outputs)
 
     # -- the release ---------------------------------------------------------------------------
 

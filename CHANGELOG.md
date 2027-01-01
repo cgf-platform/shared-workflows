@@ -11,6 +11,17 @@ existing green build. **PATCH** — a fix restoring intended behaviour.
 
 ---
 
+## v6.3.0
+
+**Added**
+- **`image-promote` picks the version when none is typed on the default branch**: the one that
+  `healthy-in` has now, staging for a Promote to prod, or else the highest published release. Such a
+  run was refused before. From a release tag a blank version is still that tag, and from any other
+  branch it is still refused. What is picked goes through the same checks as a typed version.
+- **`validate-release-version` takes `default-branch`**, blank by default, for the same.
+
+A caller changes only its tag. No input, secret or permission changes.
+
 ## v6.2.0
 
 **Added**

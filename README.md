@@ -155,7 +155,7 @@ name: Promote
 on:
   workflow_dispatch:
     inputs:
-      version: { description: "Released version, 1.2.3 or v1.2.3. Blank: the tag picked in \"Use workflow from\"", required: false }
+      version: { description: "Released version, 1.2.3 or v1.2.3. Blank: picked for you, see Promoting a release", required: false }
       environment: { description: "Environment", type: choice, options: [ prod ] }
 
 jobs:
@@ -605,12 +605,24 @@ the person who deploys.
 The `check` job, which writes nothing, checks the names, takes the version as `1.2.3` or as
 the tag `v1.2.3`, and refuses a version that is not a published GitHub Release of the
 calling repository: a candidate `main-<sha>` never is one. It then reads the digest that the
-release tag names in the registry. Left blank, the version is the release tag the run
-started from, picked in "Use workflow from" (the Tags tab); a blank version from a branch is
-refused. That run uses the workflow file as it was at that tag, so a tag cut before the
-repository had this Promote does not offer it: run from the default branch and type the
-version instead. The `promote` job needs it, holds no scope of the
-`GITHUB_TOKEN`, and alone uses the key of the tenant's Promote App. It mints a token for the
+release tag names in the registry.
+
+Left blank, the version is picked:
+
+| Run from | The version is |
+|---|---|
+| the default branch, with `healthy-in` | the one that environment has now, staging for prod |
+| the default branch, without it | the highest published release |
+| a release tag, picked in "Use workflow from" (the Tags tab) | that tag |
+| another branch | refused |
+
+A run from a tag uses the workflow file as it was at that tag, so a tag cut before the
+repository had this Promote runs the one of its time: run from the default branch instead. To
+read the version another environment has, and only then, `check` uses the key of the tenant's
+Promote App, for a token that reads the GitOps repository.
+
+The `promote` job needs `check`, holds no scope of the
+`GITHUB_TOKEN`, and alone writes with the key of the tenant's Promote App. It mints a token for the
 GitOps repository only, with `contents: write` only, which expires within the hour and is
 revoked when the job ends, checks that repository out with it, and writes
 `apps/<image-name>/envs/<environment>/version.yml` through the
@@ -647,7 +659,7 @@ used yet: it is in public preview, and an App takes at most 10 of its policies, 
 calling repository.
 
 Inputs: `image-name` (required, a package name of one segment, which is also the service's
-folder `apps/<image-name>`), `version` (required, `1.2.3` or `v1.2.3`), `environment`
+folder `apps/<image-name>`), `version` (optional, `1.2.3` or `v1.2.3`; blank, see above), `environment`
 (required, no default), `healthy-in` (optional, an environment), `gitops-repository` (required, `owner/name`), `app-client-id`
 (required). Secret: `PROMOTE_APP_PRIVATE_KEY`. Outputs `digest`, `tag` and `commit` (the
 commit pushed to the GitOps repository, empty when nothing was written). Callers grant
